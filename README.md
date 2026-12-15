@@ -27,10 +27,12 @@ version 3 or later.
   addresses to type. Connections use QUIC, encrypted with a per-session
   certificate whose fingerprint clients pin.
 - **Bots** at three skill levels, which can also play for you
-  (`--autoplay`).
+  (`--autoplay`). Hard bots map the floor to stay out of closing pockets,
+  and stronger bots cut riders off and hunt them late in a round.
 - **Rules familiar from the genre**: grinding along walls to gain speed,
   rubber to survive a near-miss, a rechargeable brake, queued turns,
-  walls that linger after a crash, and rounds and matches.
+  walls that linger after a crash, and rounds and matches. Rounds that go
+  on past 30 seconds speed up steadily until someone makes a mistake.
 - **Menus and art in the style of
   [nodewright](https://github.com/jm2/nodewright)**: a dark floor with a
   steel lattice, glowing translucent walls, a monospace UI, and synthesised
@@ -146,9 +148,10 @@ The tests include:
 
 Measured on a cloud container (one core, release build):
 
-- Six riders with bots cost about **0.4 ms of CPU per second of play**
-  (0.38 µs per 1 ms tick).
-- Sixteen riders cost about 1.2 µs per tick.
+- Six riders with bots cost about **0.7 ms of CPU per second of play**
+  (0.7 µs per 1 ms tick).
+- Sixteen riders cost about 2.5 µs per tick.
+- Hard bots beat Normal ones in about 70–80% of matches.
 - An input sent over loopback QUIC is relayed back by the host in a median
   of **0.4 ms** (95th percentile 0.8 ms).
 

@@ -300,6 +300,16 @@ fn join_hint(reach: &[std::net::SocketAddr]) -> String {
     }
 }
 
+/// The round started speeding up in the last two seconds.
+fn just_sped_up(w: &sim::World) -> bool {
+    let t = w.tuned();
+    let raced = w.tick.saturating_sub(w.round_start + t.countdown);
+    w.phase == Phase::Race
+        && t.speed_ramp > 0
+        && raced >= t.ramp_after
+        && raced - t.ramp_after < w.rules.tick_hz * 2
+}
+
 /// The centre banner: (big line, small line).
 pub fn banner(s: &Session) -> (String, String) {
     match &s.status {
@@ -340,9 +350,14 @@ pub fn banner(s: &Session) -> (String, String) {
             )
         }
         Phase::Race => {
-            let since = w.tick.saturating_sub(w.round_start + w.tuned().countdown);
+            let t = w.tuned();
+            let since = w.tick.saturating_sub(w.round_start + t.countdown);
             if since < hz * 6 / 10 {
                 return ("GO".into(), String::new());
+            }
+            let alive = me.is_none_or(|p| w.cycles[usize::from(p)].alive);
+            if alive && just_sped_up(w) {
+                return ("SPEED UP".into(), "It only gets faster from here.".into());
             }
             match me.map(|p| &w.cycles[usize::from(p)]) {
                 Some(c) if !c.alive && w.players[usize::from(me.unwrap_or(0))].active => {
@@ -551,8 +566,9 @@ pub fn update(
         }
         for (b, mut node, mut bg) in &mut bars {
             let (f, colour) = match b.0 {
+                // How close to flat out (the top rises late in a round).
                 Gauge::Speed => (
-                    c.speed as f32 / t.speed_max.max(1) as f32,
+                    c.speed as f32 / w.top_speed().max(1) as f32,
                     if c.grind > 0 {
                         palette::team(s.you().unwrap_or(0))
                     } else {
@@ -615,6 +631,25 @@ pub fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speed_up_is_announced_for_two_seconds() {
+        let mut w = sim::World::new(sim::Ruleset::default(), 2, 0);
+        let mut ev = Vec::new();
+        while w.phase != Phase::Race {
+            w.step(&mut ev);
+        }
+        // Only the clock matters: set it to moments either side.
+        let go = w.tick;
+        let at = |w: &mut sim::World, ms: u32| {
+            w.tick = go + ms;
+            just_sped_up(w)
+        };
+        assert!(!at(&mut w, 29_999));
+        assert!(at(&mut w, 30_000));
+        assert!(at(&mut w, 31_999));
+        assert!(!at(&mut w, 32_000));
+    }
 
     #[test]
     fn the_lobby_says_where_to_join() {

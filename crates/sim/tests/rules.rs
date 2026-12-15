@@ -261,3 +261,59 @@ fn spawns_are_on_whole_cells_and_apart() {
         }
     }
 }
+
+#[test]
+fn your_own_wall_is_named_but_no_kill() {
+    let mut w = World::new(rules(), 2, 0);
+    racing(&mut w);
+    place(&mut w, 0, 10, 10, Dir::East);
+    place(&mut w, 1, 4, 50, Dir::East);
+    // East, south, a short way west, then north into the first leg.
+    run(&mut w, 100, |_| false);
+    w.apply(0, Input::Turn(Turn::Right));
+    run(&mut w, 100, |_| false);
+    w.apply(0, Input::Turn(Turn::Right));
+    run(&mut w, 50, |_| false);
+    w.apply(0, Input::Turn(Turn::Right));
+    let ev = run(&mut w, 2000, |w| !w.cycles[0].alive);
+    assert!(!w.cycles[0].alive);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        Event::Crashed {
+            player: 0,
+            killer: Some(0),
+            ..
+        }
+    )));
+    assert_eq!(w.cycles[0].killer, Some(0));
+    assert_eq!(w.players[0].kills, 0, "no credit for your own wall");
+}
+
+#[test]
+fn long_rounds_speed_up() {
+    let r = Ruleset {
+        arena: 400,
+        ramp_after_ms: 500,
+        speed_ramp: 6_000,
+        ..Ruleset::default()
+    };
+    let cruise = |mc: i64| mc * UNIT / 1000;
+    let mut w = World::new(r, 2, 0);
+    racing(&mut w);
+    let start = w.cycles[0].speed;
+    assert_eq!(w.cruise(), cruise(24_000));
+    let ev = run(&mut w, 499, |_| false);
+    assert_eq!(
+        w.cruise(),
+        cruise(24_000),
+        "nothing changes for the first half second"
+    );
+    assert!(!ev.contains(&Event::SpeedUp));
+    let ev = run(&mut w, 1001, |_| false);
+    // A second into the ramp: 6 cells a second faster.
+    assert_eq!(w.cruise(), cruise(30_000));
+    assert_eq!(ev.iter().filter(|e| **e == Event::SpeedUp).count(), 1);
+    assert!(w.cycles[0].alive && w.cycles[0].speed > start);
+    // The top speed rises with it, keeping the room grinding has.
+    assert_eq!(w.top_speed() - w.cruise(), cruise(90_000 - 24_000));
+}

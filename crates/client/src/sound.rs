@@ -30,11 +30,12 @@ pub enum Sfx {
     RoundWin,
     RoundLose,
     MatchWin,
+    SpeedUp,
     Engine,
 }
 
 impl Sfx {
-    pub const ALL: [Sfx; 11] = [
+    pub const ALL: [Sfx; 12] = [
         Sfx::Move,
         Sfx::Select,
         Sfx::Turn,
@@ -45,6 +46,7 @@ impl Sfx {
         Sfx::RoundWin,
         Sfx::RoundLose,
         Sfx::MatchWin,
+        Sfx::SpeedUp,
         Sfx::Engine,
     ];
 
@@ -60,6 +62,7 @@ impl Sfx {
             Sfx::RoundWin => "round_win",
             Sfx::RoundLose => "round_lose",
             Sfx::MatchWin => "match_win",
+            Sfx::SpeedUp => "speed_up",
             Sfx::Engine => "engine",
         }
     }
@@ -164,6 +167,14 @@ impl Sfx {
                 }
                 b.bell(0.6, 2093.0, 0.4, 0.6, 1.2);
                 b.finish(0.8)
+            }
+            Sfx::SpeedUp => {
+                // Two rising sweeps, the second higher: it only gets faster.
+                let mut b = Buf::new(0.75);
+                b.tone(0.0, 0.28, 330.0, 660.0, Wave::Triangle, 0.6, 0.006, 0.08);
+                b.tone(0.3, 0.4, 440.0, 990.0, Wave::Triangle, 0.7, 0.006, 0.16);
+                b.lowpass(4500.0);
+                b.finish(0.65)
             }
             Sfx::Engine => engine(),
         }
@@ -483,6 +494,7 @@ pub fn listen(
             Event::MatchOver { winner } if me.is_some() && winner == me => {
                 queue.0.push(Sfx::MatchWin)
             }
+            Event::SpeedUp => queue.0.push(Sfx::SpeedUp),
             _ => {}
         }
     }

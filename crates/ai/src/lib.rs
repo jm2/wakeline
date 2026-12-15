@@ -8,8 +8,22 @@
 //! room, judged two moves deep with rays. Bots also take a wall alongside
 //! when they can, for the grinding speed, and wander a little when the floor
 //! is open, so no two rounds play the same.
+//!
+//! Hard bots also keep a coarse map of the floor ([`floor`]) and flood-fill
+//! it, so they don't turn into a pocket that's closing, however long the
+//! straight into it.
+//!
+//! Normal and Hard bots attack: riding alongside someone and ahead of
+//! them, they turn across their line when their wall gets there first.
+//! Once a round has started to speed up and three or fewer are left, they
+//! go looking for the others rather than ride the rim waiting for a
+//! mistake.
+
+pub mod floor;
 
 use sim::{Dir, Input, Phase, Pos, Tick, Turn, UNIT, World};
+
+use floor::Floor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -38,12 +52,24 @@ impl Level {
         }
     }
 
-    /// Spare room, in cells, kept beyond what reacting needs.
+    /// Spare room, in cells, kept beyond what reacting needs. Quicker bots
+    /// need less: they see the wall coming sooner.
     fn margin(self) -> i64 {
         match self {
-            Level::Easy => 1,
+            Level::Easy => 3,
             Level::Normal => 2,
-            Level::Hard => 3,
+            Level::Hard => 1,
+        }
+    }
+
+    /// Chance in 1000, per think on an open floor late in a round, of a
+    /// turn towards the nearest rider (about once a second either way).
+    /// Hunting from the start makes a duel a coin flip; late, it ends one.
+    fn hunt(self) -> u32 {
+        match self {
+            Level::Easy => 0,
+            Level::Normal => 35,
+            Level::Hard => 14,
         }
     }
 
@@ -62,6 +88,7 @@ pub struct Bot {
     pub level: Level,
     next: Tick,
     rng: u64,
+    floor: Floor,
 }
 
 /// How far ahead rays look, in cells.
@@ -74,6 +101,7 @@ impl Bot {
             level,
             next: 0,
             rng: seed ^ (u64::from(player) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            floor: Floor::new(),
         }
     }
 
@@ -114,6 +142,10 @@ impl Bot {
         if ahead <= need || pinned {
             let l = self.room(w, c.pos, c.dir.left());
             let r = self.room(w, c.pos, c.dir.right());
+            // A clearly smaller pocket loses, whatever the rays say.
+            if let Some(turn) = self.pocket_choice(w, c.pos, c.dir, need) {
+                return Some(Input::Turn(turn));
+            }
             let best = if l == r {
                 if self.roll(2) == 0 {
                     Turn::Left
@@ -147,6 +179,43 @@ impl Bot {
             }
         }
 
+        // Straight on leads into a pocket, and there's a way out: take it.
+        if self.level == Level::Hard && ahead < 20 * UNIT {
+            self.floor.update(w);
+            let cap = self.floor.area() / 8;
+            let here = self.floor.room(c.pos, c.dir, cap);
+            if here < cap {
+                for turn in [Turn::Left, Turn::Right] {
+                    let d = c.dir.turned(turn);
+                    if self.floor.room(c.pos, d, cap) > here * 2
+                        && free(w, c.pos, d, sight) > need * 2
+                    {
+                        return Some(Input::Turn(turn));
+                    }
+                }
+            }
+        }
+
+        if let Some(turn) = self.cut_off(w, need) {
+            return Some(Input::Turn(turn));
+        }
+
+        // Once the round speeds up, with few left, head for the nearest
+        // rider now and then, even off a wall being ground (riding the rim
+        // is safe for as long as the ramp allows).
+        if w.alive() <= 3
+            && w.cruise() > t.speed
+            && ahead > need * 3
+            && self.roll(1000) < self.level.hunt()
+            && let Some(turn) = towards_nearest(w, self.player)
+            && free(w, c.pos, c.dir.turned(turn), sight) > need * 3
+            && self
+                .pocket_choice(w, c.pos, c.dir, need)
+                .is_none_or(|t| t == turn)
+        {
+            return Some(Input::Turn(turn));
+        }
+
         // Wander now and then on open floor, but not off a grinding wall.
         if c.grind == 0 && ahead > need * 3 && self.roll(1000) < self.level.wander() {
             let turn = if self.roll(2) == 0 {
@@ -159,6 +228,83 @@ impl Bot {
             }
         }
         None
+    }
+
+    /// A turn that cuts off a rider running alongside, if there's one to
+    /// make: it's behind us, close, heading the same way, and our wall can
+    /// cross its line before it gets there, with room for us beyond.
+    fn cut_off(&mut self, w: &World, need: i64) -> Option<Turn> {
+        let lead = match self.level {
+            Level::Easy => return None,
+            // How much sooner than them we must get there, in permille of
+            // their time.
+            Level::Normal => 600,
+            Level::Hard => 800,
+        };
+        let me = usize::from(self.player);
+        let c = &w.cycles[me];
+        let (fx, fy) = c.dir.delta();
+        let sight = SIGHT * UNIT;
+        for (o, other) in w.cycles.iter().enumerate() {
+            if o == me || !other.alive || other.dir != c.dir {
+                continue;
+            }
+            let (dx, dy) = (c.pos.x - other.pos.x, c.pos.y - other.pos.y);
+            // How far ahead of them we are, and how far to the side.
+            let ahead = dx * fx + dy * fy;
+            let (sx, sy) = (dx - ahead * fx, dy - ahead * fy);
+            let side = sx.abs() + sy.abs();
+            if !(2 * UNIT + 1..=30 * UNIT).contains(&ahead) || !(UNIT..=12 * UNIT).contains(&side) {
+                continue;
+            }
+            // Towards their line.
+            let turn = if c.dir.left().delta() == (-sx.signum(), -sy.signum()) {
+                Turn::Left
+            } else {
+                Turn::Right
+            };
+            // Our wall crosses their line in side/our-speed; they reach
+            // our turning point in ahead/their-speed.
+            if side * other.speed * 1000 > ahead * c.speed * lead {
+                continue;
+            }
+            let to = c.dir.turned(turn);
+            if free(w, c.pos, to, sight) < side + 2 * need {
+                continue;
+            }
+            if let Some(safe) = self.pocket_choice(w, c.pos, c.dir, need)
+                && safe != turn
+            {
+                continue;
+            }
+            return Some(turn);
+        }
+        None
+    }
+
+    /// For a bot that maps the floor: when both turns are safe to make
+    /// (`need` clear that way) but lead to clearly different amounts of
+    /// floor, the turn to the bigger. The map can't tell a gap too tight to
+    /// ride through, so it only chooses between turns the rays allow.
+    fn pocket_choice(&mut self, w: &World, from: Pos, dir: Dir, need: i64) -> Option<Turn> {
+        if self.level != Level::Hard {
+            return None;
+        }
+        let sight = SIGHT * UNIT;
+        if free(w, from, dir.left(), sight) <= need || free(w, from, dir.right(), sight) <= need {
+            return None;
+        }
+        self.floor.update(w);
+        let cap = self.floor.area() / 4;
+        let l = self.floor.room(from, dir.left(), cap);
+        let r = self.floor.room(from, dir.right(), cap);
+        if l * 4 < r * 3 {
+            Some(Turn::Right)
+        } else if r * 4 < l * 3 {
+            Some(Turn::Left)
+        } else {
+            None
+        }
     }
 
     /// How promising a heading is: the room straight along it, plus the best
@@ -185,6 +331,29 @@ impl Bot {
         }
         run + best_side * 3 / 4
     }
+}
+
+/// The turn towards the nearest other rider, when they're more to one side
+/// than ahead (or behind); None when they're ahead already, or alone.
+fn towards_nearest(w: &World, player: u16) -> Option<Turn> {
+    let me = &w.cycles[usize::from(player)];
+    let (x, y) = (me.pos.x, me.pos.y);
+    let nearest = w
+        .cycles
+        .iter()
+        .enumerate()
+        .filter(|&(o, c)| o != usize::from(player) && c.alive)
+        .min_by_key(|(_, c)| (c.pos.x - x).abs() + (c.pos.y - y).abs())?
+        .1;
+    let (vx, vy) = (nearest.pos.x - x, nearest.pos.y - y);
+    let (fx, fy) = me.dir.delta();
+    let (lx, ly) = me.dir.left().delta();
+    let ahead = vx * fx + vy * fy;
+    let left = vx * lx + vy * ly;
+    if ahead > left.abs() {
+        return None;
+    }
+    Some(if left > 0 { Turn::Left } else { Turn::Right })
 }
 
 /// Free distance from `from` along `dir`, up to `sight`.

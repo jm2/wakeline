@@ -47,11 +47,16 @@ pub enum Event {
     Turned {
         player: u16,
     },
+    /// `killer` owns the wall hit (the rider's own included); None for
+    /// the rim.
     Crashed {
         player: u16,
         killer: Option<u16>,
         at: Pos,
     },
+    /// The round has gone on long enough that cruising speed starts to
+    /// rise (see [`World::cruise`]).
+    SpeedUp,
     RoundOver {
         winner: Option<u16>,
     },
@@ -97,6 +102,7 @@ pub struct Cycle {
     /// Queued turns, oldest first.
     pub queue: [Option<Turn>; 8],
     pub died: Tick,
+    /// Whose wall the rider hit (its own included); None for the rim.
     pub killer: Option<u16>,
 }
 
@@ -413,7 +419,29 @@ impl World {
         }
     }
 
+    /// The speed riders settle back to: the ruleset's cruising speed, rising
+    /// steadily once a round has raced for a while, so it can't go on
+    /// forever.
+    pub fn cruise(&self) -> i64 {
+        let t = self.tuned();
+        let raced = self.tick.saturating_sub(self.round_start + t.countdown);
+        let over = i64::from(raced.saturating_sub(t.ramp_after));
+        t.speed + t.speed_ramp * over / t.hz
+    }
+
+    /// The top speed now: the ruleset's, raised as much as cruising speed
+    /// has been, so grinding still pays and riding flat out along the rim
+    /// can't outlast the ramp.
+    pub fn top_speed(&self) -> i64 {
+        self.tuned().speed_max + (self.cruise() - self.tuned().speed)
+    }
+
     fn race(&mut self, events: &mut Vec<Event>) {
+        let t = self.tuned();
+        // Racing starts the tick after the countdown ends.
+        if t.speed_ramp > 0 && self.tick == self.round_start + t.countdown + t.ramp_after.max(1) {
+            events.push(Event::SpeedUp);
+        }
         let n = self.cycles.len();
         // Riders move one after another, in an order that rotates every
         // tick so no one wins every same-tick race to a point.
@@ -467,6 +495,7 @@ impl World {
         }
 
         // Speed: grinding, braking, settling back to cruise.
+        let (cruise, top) = (self.cruise(), self.top_speed());
         let grind = self.grind(player);
         let braking = self.players[p].braking;
         let c = &mut self.cycles[p];
@@ -481,17 +510,17 @@ impl World {
         let mut a = grind;
         if brakes {
             a -= t.brake_decel;
-        } else if c.speed > t.speed {
+        } else if c.speed > cruise {
             a -= t.settle_down;
-        } else if c.speed < t.speed {
+        } else if c.speed < cruise {
             a += t.settle_up;
         }
         let before = c.speed;
         c.speed += a / t.hz;
-        if !brakes && grind == 0 && (before - t.speed).signum() != (c.speed - t.speed).signum() {
-            c.speed = t.speed;
+        if !brakes && grind == 0 && (before - cruise).signum() != (c.speed - cruise).signum() {
+            c.speed = cruise;
         }
-        c.speed = c.speed.clamp(t.speed_min, t.speed_max);
+        c.speed = c.speed.clamp(t.speed_min, top);
 
         // Move, exactly: carry the remainder of speed / hz.
         let total = c.speed + c.carry;
@@ -520,8 +549,8 @@ impl World {
         }
         if let Some(what) = crashed {
             let killer = match what {
-                Hit::Wall(o) if o != player => Some(o),
-                _ => None,
+                Hit::Wall(o) => Some(o),
+                Hit::Rim => None,
             };
             self.crash(player, killer);
             events.push(Event::Crashed {
@@ -552,7 +581,8 @@ impl World {
         c.killer = killer;
         c.tail = c.pos;
         c.queue = [None; 8];
-        if let Some(k) = killer {
+        // A kill is someone else's wall.
+        if let Some(k) = killer.filter(|&k| k != player) {
             self.players[usize::from(k)].kills += 1;
         }
     }

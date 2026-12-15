@@ -35,23 +35,44 @@ The rules a round runs on:
   out and you live. It recharges when clear.
 - **Brake**: slows the rider while held, from a charge that recharges.
 - **Rounds**: a countdown, racing until at most one rider is left, then a
-  pause. A kill goes to whoever owns the wall that was hit,
-  unless it was the rider's own. The first to
+  pause. A crash records whose wall was hit (the rider's own included),
+  and a kill is credited when it was someone else's. The first to
   `rounds_to_win` round wins takes the match.
+- **Speed-up**: once a round has raced for `ramp_after_ms` (30 s),
+  cruising speed rises by `speed_ramp` (0.6 cells/s) every second, and the
+  top speed rises with it, so grinding still pays. Without it, the last
+  two riders could ride the rim at top speed indefinitely.
 - A fallen rider's walls stay up for `walls_linger_ms`, then go.
 
 `Ruleset` holds every number in real units (milli-cells, milliseconds).
-The host's ruleset goes to every client when the match starts, so rules
-can change without a protocol change.
+The host's ruleset goes to every client when the match starts, so the
+numbers can change without a protocol change. Adding a rule is a protocol
+change, and bumps `PROTOCOL_MAJOR`.
 
 ## Bots (`ai`)
 
 A bot reads the same `World` a player sees and returns the same `Input` a
-player would. It thinks at a person-like interval (every 14–70 ms,
-by level) and keeps a level-dependent margin beyond what reacting needs. It turns when the wall ahead is closer than it can
-react to, choosing the side with more room by casting rays two moves deep.
-When it's safe, it seeks walls to grind along. `simrun` plays bot matches
-headless to check balance and timing.
+player would. It thinks at a person-like interval: every 70, 35 or 14 ms
+for Easy, Normal and Hard. It keeps a margin beyond what reacting needs:
+3, 2 or 1 cells, since a bot that looks more often can cut it finer.
+
+- **Turning.** It turns when the wall ahead is closer than it can react
+  to, choosing the side with more room by casting rays two moves deep.
+- **Grinding.** When it's safe, it takes a wall alongside for the speed.
+- **Pockets (Hard).** It keeps a coarse map of the floor
+  (`ai::floor`) and flood-fills it. Between two safe turns it takes the
+  one that leads to more floor, and it turns off a straight that leads
+  into a pocket.
+- **Cut-offs (Normal, Hard).** Riding alongside someone and ahead of
+  them, it turns across their line when its wall will get there first.
+- **Hunting (Normal, Hard).** Once the round speeds up and three or fewer
+  are left, it turns towards the nearest rider now and then. Hunting from
+  the start made duels a coin flip.
+
+`simrun` plays bot matches headless to check balance and timing.
+`--levels normal,hard` deals the levels round the seats, and
+`--rule NAME=VALUE` overrides a rule. It reports wins and kills per seat
+by level, and the spread of round lengths.
 
 ## Following a match (`proto`)
 
@@ -148,12 +169,20 @@ the game ships no audio files.
 
 | Measure | Result | Where to measure |
 |---|---|---|
-| Tick cost, 6 riders with bots | ~0.38 µs mean (~0.4 ms per second of play) | `simrun` |
-| Tick cost, 16 riders with bots | ~1.2 µs mean | `simrun` |
+| Tick cost, 6 riders with bots | ~0.7 µs mean (~0.7 ms per second of play) | `simrun` |
+| Tick cost, 16 riders with bots | ~2.5 µs mean, 99th percentile 30 µs | `simrun` |
+| Hard against Normal, 6 riders | wins 70–83% of matches | `simrun --levels normal,hard` |
+| Hard against Normal, one on one | wins about 69% of matches | `simrun --players 2 --levels normal,hard` |
+| Racing time per round, 6 riders | median 35 s, 90th percentile 46 s, longest 59 s | `simrun` |
+| Racing time per round, 16 riders | median 46 s, 90th percentile 65 s, longest 95 s | `simrun --players 16` |
 | Loopback input relay | median 0.4 ms, 95th percentile 0.8 ms | `net/tests/lan.rs` |
 | Netcode with late inputs | bot matches with inputs up to 300 ms late stay in step | `proto/tests/netcode.rs` |
 | Slow client (a frame every 150–250 ms) | no desyncs | `lan.rs` |
 
-Rounds with six bots average about 40 s. Big fields can run long, and one
-16-rider match hit `simrun`'s 20-minute cap. A late-round speed-up is the
-likely fix, once people have played it.
+Matches are still long with 16 riders. Round wins are spread across so
+many riders that "first to 5" can take 20 rounds or more. Scoring by
+points (kills plus survival) would fix that; it's a design choice for
+people to make once they've played.
+
+The Hard bot's flood fill costs most of the tick time at 16 riders. It
+runs only when a bot must decide, which keeps the cost bounded.

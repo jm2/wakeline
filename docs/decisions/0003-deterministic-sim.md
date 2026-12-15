@@ -29,7 +29,8 @@ turn must not depend on a frame rate.
 
 - Replays and desync checks come for free: same seed and inputs, same
   hash. `simrun` replays every match to check.
-- A tick costs about 0.4 µs with six riders and bots, so even replaying
-  300 ms of history on a late input takes about 0.1 ms.
+- A tick costs under 0.7 µs with six riders, bots' thinking included
+  (replays don't run the bots), so even replaying 300 ms of history on a
+  late input takes about 0.2 ms.
 - Rules code reads slightly unusually: `speed * dt / hz` with carries
   instead of `speed * dt`.

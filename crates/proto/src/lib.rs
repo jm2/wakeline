@@ -24,8 +24,10 @@ pub use clock::{Clock, us_to_tick};
 pub use follow::{CLIENT_KEEP, Follower};
 pub use timeline::{Stats, Timeline, TooOld};
 
-pub const PROTOCOL_MAJOR: u16 = 0;
-pub const PROTOCOL_MINOR: u16 = 1;
+/// Bumped when old and new builds can't understand each other: 1 added the
+/// speed ramp to the ruleset that's sent when a match starts.
+pub const PROTOCOL_MAJOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 0;
 /// ALPN token for QUIC connections. It names the transport, not the protocol
 /// version, so a peer on another major still gets through to the handshake
 /// and hears why it can't join.

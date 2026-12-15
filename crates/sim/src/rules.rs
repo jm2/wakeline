@@ -21,6 +21,11 @@ pub struct Ruleset {
     pub speed: u32,
     pub speed_min: u32,
     pub speed_max: u32,
+    /// The speed-up that ends long rounds: once a round has raced for
+    /// `ramp_after_ms`, cruising speed rises by `speed_ramp` every second
+    /// (milli-cells per second per second; 0 for never).
+    pub ramp_after_ms: u32,
+    pub speed_ramp: u32,
     /// How fast speed settles back to cruising, from above and from below
     /// (milli-cells per second per second).
     pub settle_down: u32,
@@ -64,6 +69,8 @@ impl Default for Ruleset {
             speed: 24_000,
             speed_min: 8_000,
             speed_max: 90_000,
+            ramp_after_ms: 30_000,
+            speed_ramp: 600,
             settle_down: 5_000,
             settle_up: 14_000,
             grind_range: 5_000,
@@ -108,6 +115,8 @@ impl Ruleset {
             speed: len(self.speed),
             speed_min: len(self.speed_min),
             speed_max: len(self.speed_max),
+            ramp_after: ticks(self.ramp_after_ms),
+            speed_ramp: len(self.speed_ramp),
             settle_down: len(self.settle_down),
             settle_up: len(self.settle_up),
             grind_range: len(self.grind_range).max(1),
@@ -139,6 +148,8 @@ pub struct Tuned {
     pub speed: i64,
     pub speed_min: i64,
     pub speed_max: i64,
+    pub ramp_after: u32,
+    pub speed_ramp: i64,
     pub settle_down: i64,
     pub settle_up: i64,
     pub grind_range: i64,
