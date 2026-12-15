@@ -211,6 +211,19 @@ impl ServerHandle {
         }
     }
 
+    /// Where others on the LAN can join this game, best first: the
+    /// machine's LAN addresses when listening on all of them.
+    pub fn lan_addrs(&self) -> Vec<SocketAddr> {
+        match self.addr {
+            Some(a) if a.ip().is_unspecified() => crate::discovery::lan_addrs()
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, a.port()))
+                .collect(),
+            Some(a) => vec![a],
+            None => Vec::new(),
+        }
+    }
+
     /// The game loop has ended.
     pub fn finished(&self) -> bool {
         self.game.as_ref().is_none_or(|g| g.is_finished())

@@ -4066,6 +4066,7 @@ name = "net"
 version = "0.0.1"
 dependencies = [
  "ai",
+ "if-addrs",
  "mdns-sd",
  "proto",
  "quinn",

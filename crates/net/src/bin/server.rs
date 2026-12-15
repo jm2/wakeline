@@ -68,6 +68,17 @@ fn run() -> Result<(), String> {
         println!("{} on {a}", cfg.name);
         println!("waiting for {} player(s); {} bot(s)", cfg.humans, bots);
         println!("certificate fingerprint {}", fp.short());
+        let addrs: Vec<String> = handle
+            .lan_addrs()
+            .into_iter()
+            .map(net::discovery::address_text)
+            .collect();
+        if !addrs.is_empty() {
+            println!(
+                "players can pick it from Join LAN game, or join by address: {}",
+                addrs.join(", ")
+            );
+        }
     }
     while !handle.finished() {
         std::thread::sleep(std::time::Duration::from_millis(250));

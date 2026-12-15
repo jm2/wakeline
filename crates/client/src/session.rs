@@ -78,6 +78,8 @@ pub struct Session {
     pub status: Status,
     pub host_name: String,
     pub fingerprint: Option<Fingerprint>,
+    /// While hosting: where others on the LAN can join, best first.
+    pub reach: Vec<SocketAddr>,
     pub clock: Clock,
     pub follower: Option<Follower>,
     pub lobby: Option<Lobby>,
@@ -123,6 +125,7 @@ impl Session {
             status: Status::Connecting,
             host_name: String::new(),
             fingerprint: None,
+            reach: Vec::new(),
             clock: Clock::new(Ruleset::default().tick_hz),
             follower: None,
             lobby: None,
@@ -189,6 +192,7 @@ impl Session {
                 Ok(h) => {
                     s.link = Some(Conn::new(h.join_local(&opts.name)));
                     s.fingerprint = h.fingerprint;
+                    s.reach = h.lan_addrs();
                     s.hosting = Some(h);
                 }
                 Err(e) => s.status = Status::Closed(format!("can't host: {e}")),

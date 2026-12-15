@@ -31,5 +31,7 @@ AirPlay and Chromecast are found, and most networks let it through.
 
 - No addresses or ports to type on a normal home or office LAN.
 - Networks that block multicast need the host's address typed (port
-  47430 is assumed). The game doesn't yet show the host its own address;
-  that's a small follow-up.
+  47430 is assumed). The host sees the address to give out on the Host
+  page and in its lobby, and `wakeline-server` prints it on start: the
+  machine's LAN addresses, private IPv4 first, with container and VM
+  bridges last.

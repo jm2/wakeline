@@ -22,6 +22,9 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 mdns-sd = "0.22"
+# This machine's addresses, to show a host what others can type to join
+# (the same crate mdns-sd uses).
+if-addrs = "0.15"
 sha2 = "0.10"
 serde = "1"
 

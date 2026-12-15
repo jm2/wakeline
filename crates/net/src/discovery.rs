@@ -3,7 +3,7 @@
 //! `_wakeline._udp`, and joiners browse for it.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
@@ -30,6 +30,58 @@ pub struct Advert {
     instance: String,
     host: String,
     port: u16,
+}
+
+/// The addresses other machines on the LAN can reach this one at, best
+/// first: private IPv4 (home and office networks), other IPv4, then IPv6.
+/// Loopback and link-local addresses are left out, and virtual interfaces
+/// (containers, VMs) go last. For people to type when discovery can't
+/// reach them.
+pub fn lan_addrs() -> Vec<IpAddr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u8, IpAddr)> = ifaces
+        .iter()
+        .filter(|i| i.oper_status != if_addrs::IfOperStatus::Down)
+        .filter_map(|i| reach_rank(&i.name, i.ip()).map(|r| (r, i.ip())))
+        .collect();
+    found.sort();
+    found.dedup_by_key(|(_, ip)| *ip);
+    found.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// How good `ip` on interface `iface` is for others to join at: lower is
+/// better, None for never.
+fn reach_rank(iface: &str, ip: IpAddr) -> Option<u8> {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    let class = match ip {
+        IpAddr::V4(v4) if v4.is_link_local() => return None,
+        IpAddr::V4(v4) if v4.is_private() => 0,
+        IpAddr::V4(_) => 1,
+        // Link-local IPv6 needs a scope to be typed, so it's no use here.
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => return None,
+        // Unique local (fc00::/7), then global.
+        IpAddr::V6(v6) if v6.segments()[0] & 0xfe00 == 0xfc00 => 2,
+        IpAddr::V6(_) => 3,
+    };
+    const VIRTUAL: [&str; 11] = [
+        "docker", "br-", "veth", "virbr", "vboxnet", "vmnet", "podman", "cni", "flannel", "lxc",
+        "lxd",
+    ];
+    let virt = VIRTUAL.iter().any(|p| iface.starts_with(p));
+    Some(class + if virt { 10 } else { 0 })
+}
+
+/// An address as people should type it: no port when it's the default.
+pub fn address_text(a: SocketAddr) -> String {
+    if a.port() == crate::DEFAULT_PORT {
+        a.ip().to_string()
+    } else {
+        a.to_string()
+    }
 }
 
 pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, String> {
@@ -189,4 +241,35 @@ fn rand_tag() -> u32 {
             .map_or(0, |d| d.as_nanos()),
     );
     h.finish() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn home_networks_come_first() {
+        let rank = |iface: &str, a: &str| reach_rank(iface, ip(a));
+        assert_eq!(rank("lo", "127.0.0.1"), None);
+        assert_eq!(rank("wlan0", "169.254.3.4"), None);
+        assert_eq!(rank("eth0", "fe80::1"), None);
+        assert!(rank("wlan0", "192.168.1.20") < rank("tailscale0", "100.101.1.2"));
+        assert!(rank("tailscale0", "100.101.1.2") < rank("eth0", "fd00::5"));
+        assert!(rank("eth0", "fd00::5") < rank("eth0", "2001:db8::5"));
+        // A container bridge's private address is last among IPv4.
+        assert!(rank("docker0", "172.17.0.1") > rank("eth0", "2001:db8::5"));
+    }
+
+    #[test]
+    fn the_default_port_goes_unsaid() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(address_text(a("192.168.1.20:47430")), "192.168.1.20");
+        assert_eq!(address_text(a("192.168.1.20:5000")), "192.168.1.20:5000");
+        assert_eq!(address_text(a("[fd00::5]:47430")), "fd00::5");
+        assert_eq!(address_text(a("[fd00::5]:5000")), "[fd00::5]:5000");
+    }
 }

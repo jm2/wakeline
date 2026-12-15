@@ -460,7 +460,8 @@ fn take_screenshot(
         exit.write(AppExit::error());
         return;
     }
-    if s.world().is_none() {
+    // Wait for something to show: a match, or a lobby.
+    if s.world().is_none() && !matches!(s.status, session::Status::Lobby) {
         return;
     }
     let started = *shot.started.get_or_insert(now);

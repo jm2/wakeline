@@ -140,6 +140,8 @@ pub struct Menu {
     found: Vec<net::discovery::Found>,
     /// A problem to show under the items (bad address, no discovery).
     note: Option<String>,
+    /// This machine's LAN addresses, looked up when the Host page opens.
+    lan: Vec<std::net::IpAddr>,
     stick_wait: f32,
     backdrop_since: f64,
     closed_since: Option<f64>,
@@ -157,6 +159,7 @@ impl Menu {
             browser: None,
             found: Vec::new(),
             note: None,
+            lan: Vec::new(),
             stick_wait: 0.0,
             backdrop_since: 0.0,
             closed_since: None,
@@ -177,6 +180,9 @@ impl Menu {
         self.focus = 0;
         self.editing = false;
         self.note = None;
+        if page == Page::Host {
+            self.lan = net::discovery::lan_addrs();
+        }
         if page == Page::Join {
             if self.browser.is_none() {
                 match net::discovery::Browser::new() {
@@ -358,8 +364,13 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
             rounds_text(s.rounds).to_lowercase()
         ),
         StartHost => format!(
-            "Open the lobby: {} players and {} bots.",
-            s.humans, s.host_bots
+            "Open the lobby: {} players and {} bots. Others pick it from Join LAN game{}.",
+            s.humans,
+            s.host_bots,
+            match m.lan.first() {
+                Some(ip) => format!(", or type {ip}"),
+                None => String::new(),
+            }
         ),
         Back => "Back to the main menu.".into(),
         Resume => "Back to the match.".into(),

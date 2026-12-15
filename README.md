@@ -67,7 +67,8 @@ Every press counts: two quick taps make two turns, even within one frame.
 
 **Quick race** puts you against bots on this computer. **Host LAN game**
 opens a game other people on the network can join. **Join LAN game** lists
-the games it finds, or takes an address.
+the games it finds, or takes an address. If a network blocks discovery,
+type the address the host's lobby shows.
 
 Settings are saved to `~/.config/wakeline/settings.txt`. Set
 `WAKELINE_CONFIG` to use a different folder.

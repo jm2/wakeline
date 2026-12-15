@@ -282,6 +282,24 @@ fn secs(ticks: u32, hz: u32) -> u32 {
     ticks.div_ceil(hz.max(1))
 }
 
+/// How others reach a game this machine hosts: from their Join page, or
+/// by typing an address (the best two, for machines with several networks).
+fn join_hint(reach: &[std::net::SocketAddr]) -> String {
+    let typed: Vec<String> = reach
+        .iter()
+        .take(2)
+        .map(|&a| net::discovery::address_text(a))
+        .collect();
+    if typed.is_empty() {
+        "\nOthers join from Join LAN game on this network.".into()
+    } else {
+        format!(
+            "\nOthers join from Join LAN game on this network, or by address: {}",
+            typed.join(" or ")
+        )
+    }
+}
+
 /// The centre banner: (big line, small line).
 pub fn banner(s: &Session) -> (String, String) {
     match &s.status {
@@ -290,14 +308,14 @@ pub fn banner(s: &Session) -> (String, String) {
         Status::Lobby => {
             let sub = match &s.lobby {
                 Some(l) => {
-                    let taken = l.seats.iter().filter(|x| x.taken).count();
+                    let taken = l.seats.iter().filter(|x| x.taken && !x.bot).count();
                     let people = l.seats.iter().filter(|x| !x.bot).count();
                     format!(
                         "Waiting for riders: {taken} of {people} seats taken{}",
                         if s.hosting.is_some() {
-                            "\nOthers join from Join LAN game on this network."
+                            join_hint(&s.reach)
                         } else {
-                            ""
+                            String::new()
                         }
                     )
                 }
@@ -376,7 +394,13 @@ pub fn update(
     )>,
 ) {
     let world = s.world();
-    let n = world.map_or(0, |w| w.players.len());
+    // Before a match, the panel lists the lobby's seats instead.
+    let lobby = s.lobby.as_ref().filter(|_| world.is_none());
+    let n = match (world, lobby) {
+        (Some(w), _) => w.players.len(),
+        (None, Some(l)) => l.seats.len(),
+        (None, None) => 0,
+    };
     for (r, mut node) in &mut rows {
         let want = if r.0 < n {
             Display::Flex
@@ -434,6 +458,48 @@ pub fn update(
                 w.cycles.get(sw.0).is_some_and(|c| c.alive) || !matches!(w.phase, Phase::Race);
             let c = palette::team(sw.0 as u16);
             bg.0 = if lit { c } else { c.with_alpha(0.3) };
+        }
+    } else if let Some(l) = lobby {
+        if let Ok(mut t) = texts.p0().single_mut()
+            && t.0 != "LOBBY"
+        {
+            t.0 = "LOBBY".into();
+        }
+        for (r, mut t, mut c) in &mut texts.p1() {
+            let Some(seat) = l.seats.get(r.0) else {
+                continue;
+            };
+            let name = if seat.taken {
+                seat.name.clone()
+            } else {
+                "open seat".into()
+            };
+            if t.0 != name {
+                t.0 = name;
+            }
+            c.0 = if seat.taken {
+                palette::TEXT
+            } else {
+                palette::MUTED.with_alpha(0.6)
+            };
+        }
+        for (r, mut t) in &mut texts.p2() {
+            let Some(seat) = l.seats.get(r.0) else {
+                continue;
+            };
+            let v = match (seat.bot, seat.taken) {
+                (true, _) => "bot",
+                (false, true) => "ready",
+                (false, false) => "",
+            };
+            if t.0 != v {
+                t.0 = v.into();
+            }
+        }
+        for (sw, mut bg) in &mut swatches {
+            let c = palette::team(sw.0 as u16);
+            let taken = l.seats.get(sw.0).is_some_and(|x| x.taken);
+            bg.0 = if taken { c } else { c.with_alpha(0.3) };
         }
     }
     let (big, small) = banner(&s);
@@ -543,5 +609,25 @@ pub fn update(
         && t.0 != line
     {
         t.0 = line;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lobby_says_where_to_join() {
+        let a = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert!(join_hint(&[]).ends_with("on this network."));
+        let two = join_hint(&[
+            a("192.168.1.20:47430"),
+            a("10.0.0.7:47430"),
+            a("10.1.0.1:47430"),
+        ]);
+        assert!(
+            two.ends_with("by address: 192.168.1.20 or 10.0.0.7"),
+            "{two}"
+        );
     }
 }
