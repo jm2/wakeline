@@ -9,8 +9,8 @@ plays over the LAN with no setup, and is free software under the GNU GPL,
 version 3 or later.
 
 > **Status: early development (0.0.1).** The rules, bots, LAN play and the
-> menus work. The rider is a placeholder model, and the numbers in the
-> ruleset haven't been tuned against real players yet.
+> menus work. The numbers in the ruleset have been tuned against bots but
+> not yet against real players.
 
 ## What's here
 
@@ -36,7 +36,8 @@ version 3 or later.
 - **Menus and art in the style of
   [nodewright](https://github.com/jm2/nodewright)**: a dark floor with a
   steel lattice, glowing translucent walls, a monospace UI, and synthesised
-  sounds. A live bot match plays behind the main menu.
+  sounds. Riders are faceted hovering darts whose wall streams off a tail
+  fin. A live bot match plays behind the main menu.
 
 ## Building
 

@@ -11,6 +11,7 @@ mod hud;
 mod input;
 mod menu;
 mod palette;
+mod rider;
 mod scene;
 mod session;
 mod settings;

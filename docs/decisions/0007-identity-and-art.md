@@ -25,14 +25,18 @@ family.
   fill lights, bloom, the TonyMcMapface tonemapper and distance fog.
 - **Walls** are translucent, emissive, and brighter along the top, in each
   rider's colour.
-- **The rider is a placeholder** built from primitives: two wheels with
-  glowing hubs, a body, a canopy and light strips. A real model can
-  replace `scene::spawn_rider` without touching anything else.
+- **The rider is a faceted dart that hovers** just above the floor. It is
+  built in code (`rider.rs`) from lofted cross-sections, so there are no
+  model files. It has a steel hull, a glass canopy, light strips along the
+  chines and a tail fin in the rider's colour. The wall streams off the
+  fin's trailing edge, so it reads as part of the rider. Flat shading keeps
+  the facets crisp under bloom.
 - **Sounds are synthesised at startup** with nodewright's synth code, so no
   audio files ship.
 
 ## Consequences
 
 - No third-party art or audio, so no licensing questions yet.
-- The rider model is the most visible gap. A modelled rider (glTF, CC-BY-SA
-  or GPL) is the obvious next art task.
+- A rider built in code is easy to tweak, but is harder for an artist to
+  work on. A modelled rider (glTF, CC-BY-SA or GPL) can replace
+  `rider::Meshes` without touching anything else.

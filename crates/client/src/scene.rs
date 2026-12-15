@@ -4,8 +4,8 @@
 //! cool key light, a blue fill and a navy ambient. Walls are translucent
 //! ribbons in the rider's colour with a bright top edge for the bloom.
 //!
-//! The rider is a placeholder built from primitives until there's a model:
-//! two glowing wheels, a gunmetal body, a canopy and a headlight.
+//! Riders are hovering darts with an emitter fin their wall streams from
+//! (see [`crate::rider`]).
 //!
 //! Coordinates: cell (x, y) is world (x, 0, y), north towards -z. Models
 //! face -z, their front at the origin (the point the sim moves).
@@ -21,14 +21,13 @@ use sim::{Event, UNIT};
 
 use crate::camera::{forward, yaw_of};
 use crate::palette;
+use crate::rider::{self, WAKE_AT};
 use crate::session::Session;
 use crate::settings::Settings;
 
 /// Wall height and thickness, in cells.
 pub const WALL_H: f32 = 0.9;
 const WALL_T: f32 = 0.08;
-/// Rider length: the wall comes out behind it.
-pub const RIDER_LEN: f32 = 1.5;
 const PLAYERS: usize = 16;
 
 /// Everything belonging to the arena on show, cleared for a new one.
@@ -77,11 +76,10 @@ pub fn bloom() -> bevy::post_process::bloom::Bloom {
 #[derive(Resource)]
 pub struct Kit {
     cube: Handle<Mesh>,
-    wheel: Handle<Mesh>,
-    hub: Handle<Mesh>,
     ball: Handle<Mesh>,
+    rider: rider::Meshes,
+    hull: Handle<StandardMaterial>,
     steel: Handle<StandardMaterial>,
-    darkm: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     lamp: Handle<StandardMaterial>,
     rim: Handle<StandardMaterial>,
@@ -149,18 +147,18 @@ pub fn setup_kit(
     let team: Vec<Color> = (0..PLAYERS as u16).map(palette::team).collect();
     let kit = Kit {
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        wheel: meshes.add(Torus {
-            minor_radius: 0.085,
-            major_radius: 0.3,
-        }),
-        hub: meshes.add(Cylinder::new(0.24, 0.05).mesh().resolution(20).build()),
         ball: meshes.add(Sphere::new(0.5).mesh().ico(2).expect("ico")),
+        rider: rider::Meshes::new(&mut meshes, WALL_H, WALL_T),
+        // Less metallic than the trims, so the facets catch the key light.
+        hull: metal(&mut mats, palette::STEEL, 0.55, 0.36),
         steel: metal(&mut mats, palette::STEEL, 0.85, 0.32),
-        darkm: metal(&mut mats, palette::DARKM, 0.7, 0.45),
+        // Smoked glass with the cockpit's faint ice glow behind it, so the
+        // canopy reads against the hull.
         glass: mats.add(StandardMaterial {
-            base_color: Color::srgba(0.05, 0.08, 0.16, 0.85),
-            metallic: 0.2,
-            perceptual_roughness: 0.08,
+            base_color: Color::srgba(0.10, 0.16, 0.30, 0.9),
+            emissive: palette::glow(palette::ICE, 0.12),
+            metallic: 0.1,
+            perceptual_roughness: 0.06,
             reflectance: 0.9,
             alpha_mode: AlphaMode::Blend,
             ..default()
@@ -435,10 +433,14 @@ fn cells(x: i64, y: i64) -> Vec2 {
 
 fn spawn_rider(commands: &mut Commands, kit: &Kit, p: u16) -> Entity {
     let i = usize::from(p) % PLAYERS;
-    let part = |mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
-        (Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), t)
+    let part = |mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>| {
+        (
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(mat.clone()),
+            Transform::default(),
+        )
     };
-    let wheel_turn = Quat::from_rotation_z(FRAC_PI_2);
+    let m = &kit.rider;
     commands
         .spawn((
             Transform::default(),
@@ -451,64 +453,15 @@ fn spawn_rider(commands: &mut Commands, kit: &Kit, p: u16) -> Entity {
             OnArena,
         ))
         .with_children(|c| {
-            // Wheels: dark tyres with glowing hubs.
-            for z in [0.36, 1.12] {
-                c.spawn(part(
-                    &kit.wheel,
-                    &kit.darkm,
-                    Transform::from_xyz(0.0, 0.385, z).with_rotation(wheel_turn),
-                ));
-                c.spawn(part(
-                    &kit.hub,
-                    &kit.trim[i],
-                    Transform::from_xyz(0.0, 0.385, z).with_rotation(wheel_turn),
-                ));
-            }
-            // Body, nose and tail.
-            c.spawn(part(
-                &kit.cube,
-                &kit.steel,
-                Transform::from_xyz(0.0, 0.62, 0.74).with_scale(Vec3::new(0.34, 0.3, 1.04)),
-            ));
-            c.spawn(part(
-                &kit.cube,
-                &kit.darkm,
-                Transform::from_xyz(0.0, 0.5, 0.2)
-                    .with_rotation(Quat::from_rotation_x(0.35))
-                    .with_scale(Vec3::new(0.3, 0.2, 0.46)),
-            ));
-            c.spawn(part(
-                &kit.cube,
-                &kit.darkm,
-                Transform::from_xyz(0.0, 0.7, 1.3)
-                    .with_rotation(Quat::from_rotation_x(-0.3))
-                    .with_scale(Vec3::new(0.32, 0.16, 0.34)),
-            ));
-            // Canopy.
-            c.spawn(part(
-                &kit.ball,
-                &kit.glass,
-                Transform::from_xyz(0.0, 0.8, 0.56).with_scale(Vec3::new(0.28, 0.24, 0.62)),
-            ));
-            // Trim lines along each side, and the tail light.
-            for x in [-0.18, 0.18] {
-                c.spawn(part(
-                    &kit.cube,
-                    &kit.trim[i],
-                    Transform::from_xyz(x, 0.6, 0.74).with_scale(Vec3::new(0.025, 0.05, 1.0)),
-                ));
-            }
-            c.spawn(part(
-                &kit.cube,
-                &kit.trim[i],
-                Transform::from_xyz(0.0, 0.72, 1.47).with_scale(Vec3::new(0.26, 0.05, 0.03)),
-            ));
-            // Headlight.
-            c.spawn(part(
-                &kit.ball,
-                &kit.lamp,
-                Transform::from_xyz(0.0, 0.55, 0.0).with_scale(Vec3::splat(0.09)),
-            ));
+            c.spawn(part(&m.hull, &kit.hull));
+            c.spawn(part(&m.canopy, &kit.glass));
+            // The fin is wall: the same glass, the same bright edge.
+            c.spawn((part(&m.fin, &kit.wall[i]), NotShadowCaster));
+            c.spawn((part(&m.fin_edge, &kit.top[i]), NotShadowCaster));
+            c.spawn((part(&m.trim, &kit.trim[i]), NotShadowCaster));
+            c.spawn((part(&m.keel, &kit.trim[i]), NotShadowCaster));
+            c.spawn((part(&m.stern, &kit.trim[i]), NotShadowCaster));
+            c.spawn((part(&m.lamps, &kit.lamp), NotShadowCaster));
         })
         .id()
 }
@@ -620,7 +573,7 @@ pub fn sync_riders(
         let fwd = forward(yaw_of(dir));
         let fwd = Vec2::new(fwd.x, fwd.z);
         let room = (pos - tail).dot(fwd);
-        let end = pos - fwd * RIDER_LEN.min(room.max(0.0)) * 0.9;
+        let end = pos - fwd * WAKE_AT.min(room.max(0.0) * 0.9);
         let show = (end - tail).length() > 0.01;
         let want = if show {
             Visibility::Inherited
