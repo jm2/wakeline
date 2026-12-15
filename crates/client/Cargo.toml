@@ -1,0 +1,24 @@
+[package]
+name = "client"
+description = "Wakeline game client (Bevy)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wakeline"
+path = "src/main.rs"
+
+[dependencies]
+# wav: the sounds are synthesised into WAV data at startup (sound.rs).
+bevy = { version = "0.20", features = ["wav"] }
+sim = { path = "../sim" }
+ai = { path = "../ai" }
+proto = { path = "../proto" }
+net = { path = "../net" }
+
+# Rendering code is float maths by nature, so the client doesn't take the
+# workspace's float_arithmetic ban (that guards the deterministic sim).
+[lints.clippy]

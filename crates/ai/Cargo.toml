@@ -1,0 +1,14 @@
+[package]
+name = "ai"
+description = "Bot riders that send the same inputs as people"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sim = { path = "../sim" }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Release archives
+/dist/

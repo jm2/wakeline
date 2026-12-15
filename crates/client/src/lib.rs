@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Wakeline, the game client: everything but the command line (main.rs).
+//!
+//! A frame: messages from the host, then your inputs (applied at once),
+//! then the world runs to the host's present, then the scene is drawn
+//! between the last two ticks. Nothing waits for the frame rate: the sim
+//! runs at 1000 ticks a second whatever the screen does.
+
+mod camera;
+mod hud;
+mod input;
+mod menu;
+mod palette;
+mod scene;
+mod session;
+mod settings;
+mod sound;
+
+use std::path::PathBuf;
+
+use bevy::app::ScheduleRunnerPlugin;
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::RenderTarget;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::post_process::bloom::Bloom;
+use bevy::prelude::*;
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
+use bevy::window::WindowResolution;
+use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
+use bevy::winit::WinitPlugin;
+
+use menu::{Menu, Page, Screen};
+use session::{Mode, Options, Session};
+use settings::{Pacing, Settings};
+
+pub use sound::write_all as write_sounds;
+
+pub const USAGE: &str =
+    "usage: wakeline [--bots N] [--level easy|normal|hard] [--arena N] [--rounds N]
+                [--name NAME] [--seed N]
+                [--host [--humans N] [--port P]] [--join ADDR [--fp HEX]] [--find]
+                [--pacing uncapped|smooth|vsync] [--pipelined] [--no-shadows] [--no-bloom]
+                [--camera chase|high|overhead] [--autoplay]
+                [--screenshot PATH --after SECS [--res WxH] [--menu [--page NAME]]]
+       wakeline --write-sounds DIR    (save the game's sounds as WAV files)
+With no match options it opens the main menu.";
+
+/// How to start: the menu, or straight into a match.
+pub struct Launch {
+    opts: Options,
+    direct: bool,
+    page: Option<Page>,
+    settings: Settings,
+    shot: Option<Shot>,
+}
+
+/// Render offscreen, save one frame after `after` seconds, exit.
+#[derive(Resource, Clone)]
+struct Shot {
+    path: PathBuf,
+    after: f64,
+    res: (u32, u32),
+    image: Option<Handle<Image>>,
+    started: Option<f64>,
+    taken: bool,
+}
+
+impl Launch {
+    pub fn menu() -> Launch {
+        Launch::from_args(std::iter::empty()).expect("no arguments always parse")
+    }
+
+    pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Launch, String> {
+        parse(args.into_iter())
+    }
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
+    let mut settings = Settings::load();
+    let mut bots = settings.bots;
+    let mut humans = 2usize;
+    let mut port = net::DEFAULT_PORT;
+    let mut level = settings.level;
+    let mut arena = settings.arena;
+    let mut rounds = settings.rounds;
+    let mut name = settings.name.clone();
+    let mut seed = None;
+    let mut host = false;
+    let mut join = None;
+    let mut fp = None;
+    let mut find = false;
+    let mut autoplay = false;
+    let mut direct = false;
+    let mut force_menu = false;
+    let mut page = None;
+    let mut shot_path = None;
+    let mut after = 6.0;
+    let mut res = (1600, 900);
+    fn num<T: std::str::FromStr>(v: Option<String>, flag: &str) -> Result<T, String> {
+        v.and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("{flag} needs a number"))
+    }
+    while let Some(a) = args.next() {
+        if matches!(
+            a.as_str(),
+            "--bots" | "--humans" | "--host" | "--join" | "--find" | "--autoplay" | "--screenshot"
+        ) {
+            direct = true;
+        }
+        match a.as_str() {
+            "--bots" => bots = num(args.next(), "--bots")?,
+            "--humans" => humans = num(args.next(), "--humans")?,
+            "--level" => {
+                let v = args.next().unwrap_or_default();
+                level = ai::Level::ALL
+                    .into_iter()
+                    .find(|l| l.name().eq_ignore_ascii_case(&v))
+                    .ok_or("--level needs easy, normal or hard")?;
+            }
+            "--arena" => arena = num::<u32>(args.next(), "--arena")?.clamp(32, 1024),
+            "--rounds" => rounds = num(args.next(), "--rounds")?,
+            "--name" => name = args.next().ok_or("--name needs a name")?,
+            "--seed" => seed = Some(num(args.next(), "--seed")?),
+            "--host" => host = true,
+            "--port" => port = num(args.next(), "--port")?,
+            "--join" => {
+                let a = args.next().ok_or("--join needs an address")?;
+                join =
+                    Some(menu::parse_addr(&a).ok_or_else(|| format!("--join: bad address {a}"))?);
+            }
+            "--fp" => {
+                fp = Some(
+                    net::Fingerprint::from_hex(&args.next().ok_or("--fp needs a fingerprint")?)
+                        .ok_or("--fp: not a fingerprint")?,
+                )
+            }
+            "--find" => find = true,
+            "--pacing" => {
+                let v = args.next().unwrap_or_default();
+                settings.pacing = Pacing::ALL
+                    .into_iter()
+                    .find(|p| p.name().eq_ignore_ascii_case(&v))
+                    .ok_or("--pacing needs uncapped, smooth or vsync")?;
+            }
+            "--camera" => {
+                settings.camera = match args.next().as_deref() {
+                    Some("chase") => settings::CamMode::Chase,
+                    Some("high") => settings::CamMode::High,
+                    Some("overhead") => settings::CamMode::Overhead,
+                    _ => return Err("--camera needs chase, high or overhead".into()),
+                }
+            }
+            "--pipelined" => settings.pipelined = true,
+            "--no-shadows" => settings.shadows = false,
+            "--no-bloom" => settings.bloom = false,
+            "--autoplay" => autoplay = true,
+            "--menu" => force_menu = true,
+            "--page" => {
+                let v = args.next().ok_or("--page needs a name")?;
+                let p = Page::parse(&v).ok_or_else(|| format!("--page: no page {v}"))?;
+                force_menu |= !p.overlay();
+                page = Some(p);
+            }
+            "--screenshot" => {
+                shot_path = Some(PathBuf::from(
+                    args.next().ok_or("--screenshot needs a path")?,
+                ))
+            }
+            "--after" => after = num(args.next(), "--after")?,
+            "--res" => {
+                let v = args.next().ok_or("--res needs WxH")?;
+                let (w, h) = v.split_once('x').ok_or("--res needs WxH")?;
+                res = (
+                    w.parse().map_err(|_| "--res: bad width")?,
+                    h.parse().map_err(|_| "--res: bad height")?,
+                );
+            }
+            "-h" | "--help" => return Err(USAGE.into()),
+            other => return Err(format!("unknown option {other}\n{USAGE}")),
+        }
+    }
+    if force_menu {
+        direct = false;
+    }
+    let seed = seed.unwrap_or_else(session::time_seed);
+    let mode = match (find, join, host) {
+        (true, _, _) => Mode::Discover,
+        (false, Some(addr), _) => Mode::Join { addr, pin: fp },
+        (false, None, true) => Mode::Host { humans, bots, port },
+        (false, None, false) => Mode::Solo { bots: bots.max(1) },
+    };
+    let shot = shot_path.map(|path| Shot {
+        path,
+        after,
+        res,
+        image: None,
+        started: None,
+        taken: false,
+    });
+    let opts = if direct {
+        Options {
+            mode,
+            name,
+            seed,
+            level,
+            arena,
+            rounds,
+            autoplay: autoplay || shot.is_some(),
+        }
+    } else {
+        Options::backdrop(seed)
+    };
+    Ok(Launch {
+        opts,
+        direct,
+        page,
+        settings,
+        shot,
+    })
+}
+
+/// Run the game until it quits.
+pub fn run(cli: Launch) {
+    let mut app = App::new();
+    let window = if cli.shot.is_some() {
+        WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..default()
+        }
+    } else {
+        WindowPlugin {
+            primary_window: Some(Window {
+                title: "Wakeline".into(),
+                resolution: WindowResolution::new(1600, 900),
+                present_mode: present_mode(&cli.settings),
+                mode: window_mode(&cli.settings),
+                ..default()
+            }),
+            ..default()
+        }
+    };
+    let mut plugins = DefaultPlugins.set(window).build();
+    if !cli.settings.pipelined {
+        // Simulate, draw and present in the same frame: one frame less
+        // between a key press and the picture that shows it.
+        plugins = plugins.disable::<PipelinedRenderingPlugin>();
+    }
+    if cli.shot.is_some() {
+        // Offscreen: no display needed, the loop runs flat out (so the
+        // printed frame rate measures the game), and silent.
+        app.add_plugins((
+            plugins
+                .disable::<WinitPlugin>()
+                .disable::<bevy::audio::AudioPlugin>(),
+            ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO),
+        ));
+    } else {
+        app.add_plugins(plugins);
+    }
+    let (screen, menu) = if cli.direct {
+        (Screen::Game, Menu::new(cli.page))
+    } else {
+        (
+            Screen::Menu,
+            Menu::new(Some(cli.page.unwrap_or(Page::Main))),
+        )
+    };
+    app.add_plugins(FrameTimeDiagnosticsPlugin::default())
+        .insert_resource(ClearColor(palette::BG))
+        .insert_resource(cli.settings)
+        .insert_resource(screen)
+        .insert_resource(menu)
+        .init_resource::<menu::Switch>()
+        .insert_resource(Session::start(cli.opts))
+        .init_resource::<camera::Rig>()
+        .init_resource::<scene::SceneState>()
+        .init_resource::<sound::SoundQueue>()
+        .insert_resource(bevy::light::DirectionalLightShadowMap { size: 4096 })
+        .add_systems(
+            Startup,
+            (
+                spawn_camera,
+                scene::setup_kit,
+                sound::setup,
+                hud::setup.after(spawn_camera),
+                menu::setup.after(hud::setup),
+            ),
+        )
+        .add_systems(
+            Update,
+            (
+                menu::switch_session,
+                session::receive,
+                menu::navigate,
+                menu::act,
+                input::ride.run_if(menu::playing),
+                input::drain.run_if(not(menu::playing)),
+                // Once a picture is taken the world holds still.
+                session::advance.run_if(|s: Option<Res<Shot>>| s.is_none_or(|s| !s.taken)),
+                menu::watch,
+                scene::build_arena,
+                scene::sync_walls,
+                scene::sync_riders,
+                scene::effects,
+                scene::animate,
+                camera::follow,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                hud::show,
+                hud::update,
+                menu::build,
+                menu::refresh,
+                apply_settings,
+                sound::listen,
+                sound::play,
+                sound::volume,
+                sound::engine_hum,
+            )
+                .chain()
+                .after(camera::follow),
+        );
+    if let Some(shot) = cli.shot {
+        app.insert_resource(shot)
+            .add_systems(Update, take_screenshot.after(hud::update));
+    }
+    app.run();
+}
+
+fn present_mode(s: &Settings) -> PresentMode {
+    match s.pacing {
+        // Immediate where there is one, else mailbox (Bevy falls back).
+        Pacing::Uncapped => PresentMode::AutoNoVsync,
+        // Mailbox where there is one, else immediate, else FIFO.
+        Pacing::Smooth => PresentMode::Mailbox,
+        Pacing::Vsync => PresentMode::AutoVsync,
+    }
+}
+
+fn window_mode(s: &Settings) -> WindowMode {
+    if s.fullscreen {
+        WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+    } else {
+        WindowMode::Windowed
+    }
+}
+
+/// Settings changed in the menu take effect at once (pipelining aside).
+fn apply_settings(
+    mut commands: Commands,
+    settings: Res<Settings>,
+    mut lights: Query<&mut DirectionalLight, With<scene::KeyLight>>,
+    cams: Query<(Entity, Has<Bloom>), With<camera::MainCamera>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    if !settings.is_changed() {
+        return;
+    }
+    for mut l in &mut lights {
+        if l.shadow_maps_enabled != settings.shadows {
+            l.shadow_maps_enabled = settings.shadows;
+        }
+    }
+    for (e, has) in &cams {
+        if settings.bloom && !has {
+            commands.entity(e).insert(scene::bloom());
+        } else if !settings.bloom && has {
+            commands.entity(e).remove::<Bloom>();
+        }
+    }
+    for mut w in &mut windows {
+        let (p, m) = (present_mode(&settings), window_mode(&settings));
+        if w.present_mode != p {
+            w.present_mode = p;
+        }
+        if w.mode != m {
+            w.mode = m;
+        }
+    }
+}
+
+fn spawn_camera(
+    mut commands: Commands,
+    settings: Res<Settings>,
+    shot: Option<ResMut<Shot>>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let mut cam = commands.spawn((
+        Camera3d::default(),
+        Camera {
+            clear_color: ClearColorConfig::Custom(palette::BG),
+            ..default()
+        },
+        camera::projection(),
+        Tonemapping::TonyMcMapface,
+        scene::bloom(),
+        // Far parts of a big arena sink into the navy.
+        DistanceFog {
+            color: palette::BG,
+            falloff: FogFalloff::Linear {
+                start: 90.0,
+                end: 420.0,
+            },
+            ..default()
+        },
+        Transform::from_xyz(80.0, 60.0, 200.0).looking_at(Vec3::new(80.0, 0.0, 80.0), Vec3::Y),
+        camera::MainCamera,
+    ));
+    if let Some(mut shot) = shot {
+        let (w, h) = shot.res;
+        let mut img = Image::new_fill(
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[0, 0, 0, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        img.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_SRC
+            | TextureUsages::COPY_DST
+            | TextureUsages::RENDER_ATTACHMENT;
+        let handle = images.add(img);
+        cam.insert(RenderTarget::Image(handle.clone().into()));
+        shot.image = Some(handle);
+        // No window to take a scale from: size the UI as a screen of this
+        // height usually would.
+        cam.commands()
+            .insert_resource(UiScale((h as f32 / 1080.0).max(1.0)));
+    }
+    if !settings.bloom {
+        cam.remove::<Bloom>();
+    }
+    let id = cam.id();
+    commands.insert_resource(hud::UiCamera(id));
+}
+
+fn take_screenshot(
+    mut commands: Commands,
+    mut shot: ResMut<Shot>,
+    s: Res<Session>,
+    time: Res<Time>,
+    diags: Res<DiagnosticsStore>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let now = time.elapsed_secs_f64();
+    if let session::Status::Closed(why) = &s.status {
+        eprintln!("closed: {why}");
+        exit.write(AppExit::error());
+        return;
+    }
+    if s.world().is_none() {
+        return;
+    }
+    let started = *shot.started.get_or_insert(now);
+    if shot.taken || now - started < shot.after {
+        return;
+    }
+    shot.taken = true;
+    let fps = diags
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.average())
+        .unwrap_or(0.0);
+    let (rollbacks, deepest) = s.follower.as_ref().map_or((0, 0), |f| {
+        (f.timeline.stats.rollbacks, f.timeline.stats.deepest)
+    });
+    eprintln!(
+        "{fps:.0} fps (average of recent frames), {rollbacks} rollbacks, deepest {deepest} ticks"
+    );
+    let Some(image) = shot.image.clone() else {
+        return;
+    };
+    let path = shot.path.clone();
+    commands
+        .spawn(Screenshot::image(image))
+        .observe(save_to_disk(path.clone()))
+        .observe(
+            move |_: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+                eprintln!("saved {}", path.display());
+                exit.write(AppExit::Success);
+            },
+        );
+}

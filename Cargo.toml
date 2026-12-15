@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+resolver = "3"
+members = ["crates/sim", "crates/ai", "crates/proto", "crates/net", "crates/client", "crates/tools"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97.1"
+license = "GPL-3.0-or-later"
+publish = false
+
+# The simulation is integer-only so every machine computes the same match
+# (ADR 0003); this keeps floats out of every crate that doesn't opt out.
+[workspace.lints.clippy]
+float_arithmetic = "deny"
+
+# Dependencies (Bevy above all) are slow unoptimised; our own code builds
+# quickly at opt-level 1.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Release archives: no symbols, and thin LTO for a smaller, slightly faster
+# binary.
+[profile.dist]
+inherits = "release"
+strip = true
+lto = "thin"

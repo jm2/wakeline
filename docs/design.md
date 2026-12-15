@@ -1,0 +1,159 @@
+# How Wakeline works
+
+This is the map of the code. The [decision records](decisions) explain why
+it's built this way, and the module docs give the detail.
+
+## The rules (`sim`)
+
+A match is a `World` stepped one tick at a time, 1000 ticks a second by
+default. Everything is an integer:
+
+- Positions are in sub-units, 65 536 to a floor cell.
+- Speeds are per second, divided by the tick rate with the remainder
+  carried, so motion is exact at any rate.
+- Times are whole ticks.
+
+The world's only inputs are turns and the brake, applied between ticks.
+The same inputs at the same ticks give the same match on every machine.
+The determinism tests check this, along with snapshot/restore and the
+world's FNV hash.
+
+The rules a round runs on:
+
+- **Riders** move along one axis at a time. A turn is a right angle. It
+  lands on the tick it's applied, unless the last turn was under
+  `turn_delay_ms` ago; then it queues, up to `turn_queue` deep.
+- **Walls** are axis-aligned segments, one per straight run of a rider's
+  path. The newest segment of each rider grows with it. A coarse grid
+  index keeps collision and grinding checks local.
+- **Grinding**: a wall alongside, within `grind_range`, accelerates the
+  rider, more the closer it is. Walls on both sides add up. Your own walls
+  and the arena rim count for less. Speed settles back to cruising when
+  clear.
+- **Rubber**: a rider that reaches a wall is held just short of it and
+  burns rubber with every bit of travel into it. Turn away before it runs
+  out and you live. It recharges when clear.
+- **Brake**: slows the rider while held, from a charge that recharges.
+- **Rounds**: a countdown, racing until at most one rider is left, then a
+  pause. A kill goes to whoever owns the wall that was hit,
+  unless it was the rider's own. The first to
+  `rounds_to_win` round wins takes the match.
+- A fallen rider's walls stay up for `walls_linger_ms`, then go.
+
+`Ruleset` holds every number in real units (milli-cells, milliseconds).
+The host's ruleset goes to every client when the match starts, so rules
+can change without a protocol change.
+
+## Bots (`ai`)
+
+A bot reads the same `World` a player sees and returns the same `Input` a
+player would. It thinks at a person-like interval (every 14–70 ms,
+by level) and keeps a level-dependent margin beyond what reacting needs. It turns when the wall ahead is closer than it can
+react to, choosing the side with more room by casting rays two moves deep.
+When it's safe, it seeks walls to grind along. `simrun` plays bot matches
+headless to check balance and timing.
+
+## Following a match (`proto`)
+
+During a match, only inputs travel.
+
+- **`Timeline`** is a world plus a window of history: snapshots, and the
+  inputs since the oldest one. Inserting an input at a past tick restores
+  the latest snapshot before it and replays to the present. An input older
+  than the history is refused (`TooOld`) without changing anything.
+- **`Clock`** estimates the host's clock from ping round trips. It trusts
+  the fastest recent round trip, and slews rather than jumps once settled.
+- **`Follower`** is a client's whole view of a match:
+  - It runs its timeline at the host's present, by the clock.
+  - It applies the player's own input immediately, at the current tick, and
+    returns it numbered to send.
+  - When the host relays an input, the follower puts it in place, replacing
+    its own guess if the host moved it.
+  - It checks the host's world hashes once a tick has settled.
+
+## The host (`net::server`)
+
+The host runs on its own thread, embedded in the hosting client or in
+`wakeline-server`. For each input it receives, it first advances the world
+to the present. Then it rules on which tick the input counts at:
+
+- An input stamped within the lag window (150 ms by default) counts where
+  the player made it.
+- An input stamped later than that is pulled forward to now, as is any
+  input stamped before the round started.
+
+The host then relays the input, with its ruling, to everyone. Every 256
+ticks, once a tick is older than the window, it sends the world's hash. A
+client that falls behind or fails a hash check asks for a keyframe: the
+host's oldest snapshot and the inputs after it.
+
+The server sleeps until the next tick or the next message, so an input is
+relayed the moment it arrives, not at the next tick. The host's own player
+uses `LocalLink`, which goes through the same input path as everyone else.
+
+## The wire (`net::link`, `net::tls`, `net::discovery`)
+
+Connections use QUIC (quinn):
+
+- A reliable stream carries control messages and the match.
+- Inputs go both as datagrams, which a lost packet can't delay, and on the
+  stream, which can't lose them. Whichever copy arrives first counts; the
+  other is recognised by its number and dropped.
+- Clock pings go as datagrams and are answered by the network task, not
+  the game thread.
+
+Each hosting session makes a self-signed certificate. Discovery adverts
+carry its SHA-256 fingerprint, and joiners pin it. Joining by address
+trusts on first use and shows the fingerprint (or takes `--fp`).
+
+Hosts advertise `_wakeline._udp` over mDNS with:
+
+- the game's name
+- the protocol major version
+- free seats
+- the fingerprint
+
+## The game (`client`)
+
+One Bevy app. In each frame's `Update`:
+
+1. **Input.** Key, mouse and pad presses are read as events, not polled
+   state, so two presses in one frame are two turns. Each goes to the
+   follower at once, which stamps it and sends it, before the world
+   advances.
+2. **Network.** The client takes in host messages and sends clock pings
+   (fast while the clock settles, then every 100 ms).
+3. **Simulation.** The follower advances to the host's present.
+4. **Scene.** Walls are synced to the world by index, so a rollback that
+   changes a wall just changes its entity. Riders are drawn between the
+   last two ticks, by how far the clock is through the current tick. A
+   rider is never drawn ahead of the simulation.
+5. **Camera, HUD, menus, sound.**
+
+The renderer isn't pipelined by default, and the present mode is uncapped
+by default (ADR 0006). With both, the time from a key press to its pixels
+is one frame of whatever the display can do.
+
+Menus mirror nodewright:
+
+- a left-hand column with the title, tagline and rows
+- a help line and footer
+- the same keys
+
+Behind the menu, a backdrop session runs a local bot match on a slowly
+orbiting camera. Sounds are synthesised at startup into WAV buffers, so
+the game ships no audio files.
+
+## Numbers to keep an eye on
+
+| Measure | Result | Where to measure |
+|---|---|---|
+| Tick cost, 6 riders with bots | ~0.38 µs mean (~0.4 ms per second of play) | `simrun` |
+| Tick cost, 16 riders with bots | ~1.2 µs mean | `simrun` |
+| Loopback input relay | median 0.4 ms, 95th percentile 0.8 ms | `net/tests/lan.rs` |
+| Netcode with late inputs | bot matches with inputs up to 300 ms late stay in step | `proto/tests/netcode.rs` |
+| Slow client (a frame every 150–250 ms) | no desyncs | `lan.rs` |
+
+Rounds with six bots average about 40 s. Big fields can run long, and one
+16-rider match hit `simrun`'s 20-minute cap. A late-round speed-up is the
+likely fix, once people have played it.

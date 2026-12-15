@@ -1,0 +1,19 @@
+[package]
+name = "tools"
+description = "Developer tools: headless bot matches, determinism and tick-cost checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "simrun"
+path = "src/simrun.rs"
+
+[dependencies]
+sim = { path = "../sim" }
+ai = { path = "../ai" }
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "proto"
+description = "Wakeline network protocol: messages, framing, and the client's rollback timeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sim = { path = "../sim" }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+
+[dev-dependencies]
+ai = { path = "../ai" }
+
+[lints]
+workspace = true

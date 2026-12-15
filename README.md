@@ -1,0 +1,161 @@
+# Wakeline
+
+Open-source arena racing. Every rider leaves a wall of light behind it,
+turns at right angles, speeds up by riding close to walls, and is out when
+it hits one. Last rider standing takes the round.
+
+Wakeline is written from scratch in Rust with [Bevy](https://bevyengine.org),
+plays over the LAN with no setup, and is free software under the GNU GPL,
+version 3 or later.
+
+> **Status: early development (0.0.1).** The rules, bots, LAN play and the
+> menus work. The rider is a placeholder model, and the numbers in the
+> ruleset haven't been tuned against real players yet.
+
+## What's here
+
+- **A 1 kHz deterministic simulation.** It uses integers only, so every
+  machine computes the same match. Turns land on the millisecond they were
+  pressed, whatever the frame rate.
+- **Uncapped frame rate.** Rendering is separate from the simulation. The
+  rider is drawn between simulation steps, so 60 Hz, 144 Hz and 500 Hz
+  displays all show smooth motion, and an input counts on the frame it
+  arrives.
+- **LAN-native multiplayer.** A host machine rules on the order of inputs
+  and relays them, and each client predicts its own moves and rolls back
+  when the host's ruling differs. Games are found over mDNS, with no
+  addresses to type. Connections use QUIC, encrypted with a per-session
+  certificate whose fingerprint clients pin.
+- **Bots** at three skill levels, which can also play for you
+  (`--autoplay`).
+- **Rules familiar from the genre**: grinding along walls to gain speed,
+  rubber to survive a near-miss, a rechargeable brake, queued turns,
+  walls that linger after a crash, and rounds and matches.
+- **Menus and art in the style of
+  [nodewright](https://github.com/jm2/nodewright)**: a dark floor with a
+  steel lattice, glowing translucent walls, a monospace UI, and synthesised
+  sounds. A live bot match plays behind the main menu.
+
+## Building
+
+You need Rust 1.97.1 or newer (Bevy 0.20's minimum). On Linux, Bevy also
+needs a few system libraries:
+
+```bash
+sudo apt install pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+```
+
+Then:
+
+```bash
+cargo run --release
+```
+
+A release build is worth the wait: an unoptimised Bevy build runs slowly.
+Debug builds already optimise dependencies (see `Cargo.toml`).
+
+## Playing
+
+| Action | Keys | Mouse / gamepad |
+|---|---|---|
+| Turn left / right | Left / Right, A / D, J / L | Left / right button; D-pad or bumpers |
+| Brake (hold) | Down, S, K, Space, Shift | Triggers, South, D-pad down |
+| Camera (chase, high, overhead) | C | North |
+| Menu | Esc | Start |
+
+Every press counts: two quick taps make two turns, even within one frame.
+
+**Quick race** puts you against bots on this computer. **Host LAN game**
+opens a game other people on the network can join. **Join LAN game** lists
+the games it finds, or takes an address.
+
+Settings are saved to `~/.config/wakeline/settings.txt`. Set
+`WAKELINE_CONFIG` to use a different folder.
+
+### Frame pacing
+
+| Setting | Behaviour | Use it for |
+|---|---|---|
+| Uncapped (default) | No vsync; draws as fast as it can | The least input lag; tearing is possible |
+| Smooth | Mailbox: newest frame at each refresh, no tearing | A good default where supported (falls back to Uncapped) |
+| VSync | Classic vsync | Saving power; adds up to a frame of lag |
+
+**Render pipelining** is off by default. Bevy normally renders one frame
+while simulating the next, which adds a frame of lag. Turn pipelining on in
+Settings if your machine can't keep up without it.
+
+### Command line
+
+```text
+wakeline [--bots N] [--level easy|normal|hard] [--arena N] [--rounds N]
+         [--name NAME] [--seed N]
+         [--host [--humans N] [--port P]] [--join ADDR [--fp HEX]] [--find]
+         [--pacing uncapped|smooth|vsync] [--pipelined] [--no-shadows] [--no-bloom]
+         [--camera chase|high|overhead] [--autoplay]
+         [--screenshot PATH --after SECS [--res WxH] [--menu [--page NAME]]]
+wakeline --write-sounds DIR
+```
+
+With no match options it opens the main menu. `--screenshot` renders
+off-screen, saves one image and exits, so it works on machines without a
+display.
+
+To run a game with no window, such as on a spare machine:
+
+```bash
+cargo run --release -p net --bin wakeline-server -- --humans 2 --bots 3
+```
+
+Games listen on UDP port 47430 by default.
+
+## Layout
+
+| Crate | What it is |
+|---|---|
+| `sim` | The rules. Integer-only and deterministic; no engine, I/O or threads. |
+| `ai` | Bots. They see only the world, like a player. |
+| `proto` | Messages, the rollback timeline, the client's clock and match follower. |
+| `net` | The authoritative server (embeddable), QUIC links, TLS pinning, mDNS discovery. |
+| `client` | The Bevy game: scene, camera, HUD, menus, sound, input. |
+| `tools` | `simrun`: headless bot matches for balance checks and timing. |
+
+Only `client` depends on Bevy. Everything the game decides lives in `sim`,
+so the server and tools build without a graphics stack.
+
+[docs/design.md](docs/design.md) explains how the pieces fit together, and
+[docs/decisions](docs/decisions) records the choices behind them.
+
+## Checks
+
+```bash
+cargo test --workspace --release
+cargo clippy --workspace --all-targets --release
+cargo run --release -p tools --bin simrun -- --players 6 --matches 4
+```
+
+The tests include:
+
+- Determinism: the same inputs give identical matches, including after
+  save and restore.
+- Rule tests: turns, grinding, rubber, brakes, collisions, scoring.
+- Netcode tests: bot matches with inputs arriving up to 300 ms late stay in
+  step.
+- Real QUIC tests over loopback, including a client that only gets a frame
+  every 150–250 ms.
+
+Measured on a cloud container (one core, release build):
+
+- Six riders with bots cost about **0.4 ms of CPU per second of play**
+  (0.38 µs per 1 ms tick).
+- Sixteen riders cost about 1.2 µs per tick.
+- An input sent over loopback QUIC is relayed back by the host in a median
+  of **0.4 ms** (95th percentile 0.8 ms).
+
+## License
+
+Copyright © 2026 the Wakeline authors.
+
+Wakeline is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version. See [LICENSE](LICENSE).
