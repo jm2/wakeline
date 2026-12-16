@@ -33,6 +33,15 @@ version 3 or later.
   rubber to survive a near-miss, a rechargeable brake, queued turns,
   walls that linger after a crash, and rounds and matches. Rounds that go
   on past 30 seconds speed up steadily until someone makes a mistake.
+- **Three ways to win**, picked when you set up a match:
+  - **Last one standing**: round wins.
+  - **Points**: rounds scored for every rider you outlive and every
+    kill. This suits big fields.
+  - **Deathmatch**: no rounds. You ride again two seconds after a crash,
+    and kills score.
+
+  Trails can be cut short, so only the last stretch of each one stands.
+  Deathmatch does this by default, so its floor never fills up.
 - **Menus and art in the style of
   [nodewright](https://github.com/jm2/nodewright)**: a dark floor with a
   steel lattice, glowing translucent walls, a monospace UI, and synthesised
@@ -91,8 +100,9 @@ Settings if your machine can't keep up without it.
 ### Command line
 
 ```text
-wakeline [--bots N] [--level easy|normal|hard] [--arena N] [--rounds N]
-         [--name NAME] [--seed N]
+wakeline [--bots N] [--level easy|normal|hard] [--arena N]
+         [--mode standing|points|deathmatch] [--rounds N] [--minutes N]
+         [--kills N] [--trail CELLS] [--name NAME] [--seed N]
          [--host [--humans N] [--port P]] [--join ADDR [--fp HEX]] [--find]
          [--pacing uncapped|smooth|vsync] [--pipelined] [--no-shadows] [--no-bloom]
          [--camera chase|high|overhead] [--autoplay]
@@ -108,6 +118,7 @@ To run a game with no window, such as on a spare machine:
 
 ```bash
 cargo run --release -p net --bin wakeline-server -- --humans 2 --bots 3
+cargo run --release -p net --bin wakeline-server -- --humans 4 --mode deathmatch --minutes 10
 ```
 
 Games listen on UDP port 47430 by default.
@@ -135,15 +146,17 @@ so the server and tools build without a graphics stack.
 cargo test --workspace --release
 cargo clippy --workspace --all-targets --release
 cargo run --release -p tools --bin simrun -- --players 6 --matches 4
+cargo run --release -p tools --bin simrun -- --mode deathmatch --players 6
 ```
 
 The tests include:
 
 - Determinism: the same inputs give identical matches, including after
   save and restore.
-- Rule tests: turns, grinding, rubber, brakes, collisions, scoring.
-- Netcode tests: bot matches with inputs arriving up to 300 ms late stay in
-  step.
+- Rule tests: turns, grinding, rubber, brakes, collisions, scoring, each
+  mode, trail length and respawns.
+- Netcode tests: bot matches in every mode, with inputs arriving up to
+  300 ms late, stay in step.
 - Real QUIC tests over loopback, including a client that only gets a frame
   every 150–250 ms.
 
@@ -151,7 +164,7 @@ Measured on a cloud container (one core, release build):
 
 - Six riders with bots cost about **0.7 ms of CPU per second of play**
   (0.7 µs per 1 ms tick).
-- Sixteen riders cost about 2.5 µs per tick.
+- Sixteen riders cost about 2.5 µs per tick, or 4.8 µs in a deathmatch.
 - Hard bots beat Normal ones in about 70–80% of matches.
 - An input sent over loopback QUIC is relayed back by the host in a median
   of **0.4 ms** (95th percentile 0.8 ms).

@@ -202,11 +202,13 @@ impl Bot {
 
         // Once the round speeds up, with few left, head for the nearest
         // rider now and then, even off a wall being ground (riding the rim
-        // is safe for as long as the ramp allows).
-        if w.alive() <= 3
-            && w.cruise() > t.speed
+        // is safe for as long as the ramp allows). In a deathmatch kills
+        // are the score, so always.
+        let late = !w.rules.mode.rounds() || (w.alive() <= 3 && w.cruise() > t.speed);
+        let keen = if w.rules.mode.rounds() { 1 } else { 3 };
+        if late
             && ahead > need * 3
-            && self.roll(1000) < self.level.hunt()
+            && self.roll(1000) < self.level.hunt() * keen
             && let Some(turn) = towards_nearest(w, self.player)
             && free(w, c.pos, c.dir.turned(turn), sight) > need * 3
             && self
@@ -254,7 +256,15 @@ impl Bot {
             let ahead = dx * fx + dy * fy;
             let (sx, sy) = (dx - ahead * fx, dy - ahead * fy);
             let side = sx.abs() + sy.abs();
-            if !(2 * UNIT + 1..=30 * UNIT).contains(&ahead) || !(UNIT..=12 * UNIT).contains(&side) {
+            // Kills are the score in a deathmatch: look wider.
+            let (far, wide) = if w.rules.mode.rounds() {
+                (30, 12)
+            } else {
+                (40, 16)
+            };
+            if !(2 * UNIT + 1..=far * UNIT).contains(&ahead)
+                || !(UNIT..=wide * UNIT).contains(&side)
+            {
                 continue;
             }
             // Towards their line.

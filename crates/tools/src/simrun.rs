@@ -6,20 +6,24 @@
 //! thousand a second with room to spare for rollbacks), and whether a
 //! second run of the same match ends in the same state.
 //!
-//! usage: simrun [--players N] [--matches N] [--rounds N] [--seed N] [--arena N]
-//!               [--levels easy,normal,hard] [--rule NAME=VALUE]...
+//! usage: simrun [--players N] [--matches N] [--mode MODE] [--rounds N] [--seed N]
+//!               [--arena N] [--levels easy,normal,hard] [--rule NAME=VALUE]...
 //!
 //! Bot levels are dealt round the seats from `--levels`, so
-//! `--levels normal,hard` pits the two against each other evenly.
+//! `--levels normal,hard` pits the two against each other evenly. Modes
+//! are standing, points and deathmatch, each with its own default rules;
+//! `--rounds` sets the round wins to take a standing match, or the rounds
+//! in a points match.
 
 use std::time::Instant;
 
-use sim::{Event, Phase, Ruleset, Tick, World};
+use sim::{Event, Mode, Phase, Ruleset, Tick, World};
 
 struct Opts {
     players: usize,
     matches: u32,
-    rounds: u16,
+    mode: Mode,
+    rounds: Option<u16>,
     seed: u64,
     arena: u32,
     levels: Vec<ai::Level>,
@@ -27,16 +31,20 @@ struct Opts {
     rules: Vec<(String, u32)>,
 }
 
-const USAGE: &str = "usage: simrun [--players N] [--matches N] [--rounds N] [--seed N] [--arena N]
-              [--levels easy,normal,hard] [--rule NAME=VALUE]...
+const USAGE: &str =
+    "usage: simrun [--players N] [--matches N] [--mode MODE] [--rounds N] [--seed N]
+              [--arena N] [--levels easy,normal,hard] [--rule NAME=VALUE]...
+modes: standing, points, deathmatch
 rules: speed, speed_max, ramp_after_ms, speed_ramp, walls_linger_ms, grind_accel, rubber,
-       turn_delay_ms";
+       turn_delay_ms, trail, respawn_ms, time_limit_ms, kills_to_win, points_outlive,
+       points_kill";
 
 fn parse() -> Result<Opts, String> {
     let mut o = Opts {
         players: 6,
         matches: 3,
-        rounds: 5,
+        mode: Mode::Standing,
+        rounds: None,
         seed: 1,
         arena: 160,
         levels: ai::Level::ALL.to_vec(),
@@ -52,7 +60,11 @@ fn parse() -> Result<Opts, String> {
         match a.as_str() {
             "--players" => o.players = num("--players")?.clamp(1, 16) as usize,
             "--matches" => o.matches = num("--matches")?.max(1) as u32,
-            "--rounds" => o.rounds = num("--rounds")?.clamp(1, 100) as u16,
+            "--rounds" => o.rounds = Some(num("--rounds")?.clamp(1, 100) as u16),
+            "--mode" => {
+                let v = args.next().ok_or("--mode needs a mode")?;
+                o.mode = Mode::from_key(&v).ok_or_else(|| format!("--mode: no mode {v}"))?;
+            }
             "--seed" => o.seed = num("--seed")?,
             "--arena" => o.arena = num("--arena")?.clamp(32, 1024) as u32,
             "--levels" => {
@@ -92,6 +104,7 @@ struct Outcome {
     /// Nanoseconds per tick, sorted.
     costs: Vec<u64>,
     kills: Vec<u16>,
+    deaths: Vec<u16>,
     /// Each round's winner, if any.
     round_winners: Vec<Option<u16>>,
     /// Each round's racing time, in ticks.
@@ -109,6 +122,12 @@ fn set_rule(r: &mut Ruleset, name: &str, v: u32) -> Result<(), String> {
         "grind_accel" => r.grind_accel = v,
         "rubber" => r.rubber = v,
         "turn_delay_ms" => r.turn_delay_ms = v,
+        "trail" => r.trail = v,
+        "respawn_ms" => r.respawn_ms = v,
+        "time_limit_ms" => r.time_limit_ms = v,
+        "kills_to_win" => r.kills_to_win = v.min(u32::from(u16::MAX)) as u16,
+        "points_outlive" => r.points_outlive = v.min(u32::from(u16::MAX)) as u16,
+        "points_kill" => r.points_kill = v.min(u32::from(u16::MAX)) as u16,
         _ => return Err(format!("--rule: no rule {name}")),
     }
     Ok(())
@@ -122,10 +141,13 @@ fn level_of(o: &Opts, p: usize) -> ai::Level {
 /// One match of bots, levels dealt round the seats.
 fn play(o: &Opts, seed: u64) -> Outcome {
     let mut rules = Ruleset {
-        rounds_to_win: o.rounds,
         arena: Ruleset::arena_for(o.players, o.arena),
-        ..Ruleset::default()
+        ..Ruleset::for_mode(o.mode)
     };
+    if let Some(n) = o.rounds {
+        rules.rounds_to_win = n;
+        rules.rounds = n;
+    }
     for (k, v) in &o.rules {
         let _ = set_rule(&mut rules, k, *v);
     }
@@ -171,6 +193,7 @@ fn play(o: &Opts, seed: u64) -> Outcome {
         rounds,
         costs,
         kills: w.players.iter().map(|p| p.kills).collect(),
+        deaths: w.players.iter().map(|p| p.deaths).collect(),
         round_winners,
         round_ticks,
     }
@@ -194,6 +217,7 @@ fn main() {
     let mut wins = [0u32; 3];
     let mut round_wins = [0u32; 3];
     let mut kills = [0u32; 3];
+    let mut deaths = [0u32; 3];
     let mut seats = [0u32; 3];
     let mut lengths: Vec<Tick> = Vec::new();
     let idx = |l: ai::Level| ai::Level::ALL.iter().position(|&x| x == l).unwrap_or(0);
@@ -215,6 +239,9 @@ fn main() {
         }
         for (p, &k) in a.kills.iter().enumerate() {
             kills[idx(level_of(&o, p))] += u32::from(k);
+        }
+        for (p, &d) in a.deaths.iter().enumerate() {
+            deaths[idx(level_of(&o, p))] += u32::from(d);
         }
         for p in 0..o.players {
             seats[idx(level_of(&o, p))] += 1;
@@ -244,12 +271,14 @@ fn main() {
         if seats[i] == 0 {
             continue;
         }
+        let per_seat = |n: u32| tenths(u64::from(n), u64::from(seats[i]));
         println!(
-            "{:<6} match wins {:>3}, round wins per seat {:>5}, kills per seat {:>5}",
+            "{:<6} match wins {:>3}, per seat: round wins {:>5}, kills {:>5}, deaths {:>5}",
             l.name(),
             wins[i],
-            tenths(u64::from(round_wins[i]), u64::from(seats[i])),
-            tenths(u64::from(kills[i]), u64::from(seats[i])),
+            per_seat(round_wins[i]),
+            per_seat(kills[i]),
+            per_seat(deaths[i]),
         );
     }
     lengths.sort_unstable();
@@ -261,20 +290,23 @@ fn main() {
     };
     // Ticks are milliseconds at the default rate.
     let secs = |t: Tick| tenths(u64::from(t), 1000);
+    if !lengths.is_empty() {
+        println!(
+            "racing time per round: median {} s, 90th {} s, longest {} s",
+            secs(pick(50)),
+            secs(pick(90)),
+            secs(lengths.last().copied().unwrap_or(0)),
+        );
+    }
+    let per = |n: u64| tenths(ticks / n.max(1), 1000);
     println!(
-        "racing time per round: median {} s, 90th {} s, longest {} s",
-        secs(pick(50)),
-        secs(pick(90)),
-        secs(lengths.last().copied().unwrap_or(0)),
-    );
-    let round_ms = ticks * 1000 / rounds.max(1) / 1000;
-    println!(
-        "{} riders: {} rounds, {} ticks; mean round {}.{} s",
+        "{} riders, {}: {} rounds, {} ticks; mean match {} s, mean round {} s",
         o.players,
+        o.mode.key(),
         rounds,
         ticks,
-        round_ms / 1000,
-        round_ms % 1000 / 100
+        per(u64::from(o.matches)),
+        per(rounds),
     );
     println!(
         "tick cost (sim and bots): mean {} ns, median {} ns, 99th {} ns, max {} ns",

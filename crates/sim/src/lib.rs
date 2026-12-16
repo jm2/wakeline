@@ -14,7 +14,7 @@ pub mod rules;
 pub mod world;
 
 pub use geom::{Dir, Pos, Turn, UNIT};
-pub use rules::{Ruleset, Tuned};
+pub use rules::{Mode, Ruleset, Tuned};
 pub use world::{Cycle, Event, Input, Phase, PlayerState, Snapshot, Wall, World};
 
 /// A simulation step number. At 1 kHz this lasts 49 days.

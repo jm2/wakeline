@@ -16,8 +16,10 @@ use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use std::collections::HashMap;
+
 use sim::geom::Seg;
-use sim::{Event, UNIT};
+use sim::{Dir, Event, UNIT, Wall};
 
 use crate::camera::{forward, yaw_of};
 use crate::palette;
@@ -94,8 +96,11 @@ pub struct Kit {
 pub struct SceneState {
     /// The arena side the floor was built for.
     arena: Option<u32>,
-    /// A drawn wall per world wall index: its entity and what it shows.
-    walls: Vec<Option<(Entity, Seg, u16)>>,
+    /// A drawn wall per world wall index: its entity, the wall, and the
+    /// part of it that stands.
+    walls: Vec<Option<(Entity, Wall, Seg)>>,
+    /// The world's `walls_floor` the slots were laid out for.
+    floor: Option<u32>,
     riders: Vec<Entity>,
     opens: Vec<Entity>,
     /// How lit each player's walls are (1 riding, fading once out).
@@ -480,16 +485,48 @@ pub fn sync_walls(
     }
     let floor = w.walls_floor as usize;
     let len = w.walls.len();
+    let draw = |seg: &Seg| wall_transform(cells(seg.x0, seg.y0), cells(seg.x1, seg.y1));
+    // A new round, or a sweep of fallen walls, numbers the walls afresh
+    // (and a rollback can undo either): keep the drawn walls still there.
+    if st.floor != Some(w.walls_floor) {
+        let mut kept: HashMap<Wall, (Entity, Seg)> = st
+            .walls
+            .drain(..)
+            .flatten()
+            .map(|(e, wall, shown)| (wall, (e, shown)))
+            .collect();
+        st.walls.resize(len, None);
+        for i in floor..len {
+            if let Some((e, shown)) = kept.remove(&w.walls[i]) {
+                st.walls[i] = Some((e, w.walls[i], shown));
+            }
+        }
+        for (e, _) in kept.into_values() {
+            commands.entity(e).despawn();
+        }
+        st.floor = Some(w.walls_floor);
+    }
+    // Walls fall (a rider out, or a trail shortening behind it), and
+    // rollbacks take walls back or change them.
     for (i, slot) in st.walls.iter_mut().enumerate() {
-        if let Some((e, seg, owner)) = *slot {
-            let same = i >= floor
-                && w.walls
-                    .get(i)
-                    .is_some_and(|x| x.seg == seg && x.owner == owner);
-            if !same {
+        let Some((e, wall, shown)) = *slot else {
+            continue;
+        };
+        let now = w
+            .walls
+            .get(i)
+            .filter(|x| i >= floor && **x == wall)
+            .and_then(|x| w.standing(x));
+        match now {
+            None => {
                 commands.entity(e).despawn();
                 *slot = None;
             }
+            Some(seg) if seg != shown => {
+                commands.entity(e).insert(draw(&seg));
+                *slot = Some((e, wall, seg));
+            }
+            Some(_) => {}
         }
     }
     st.walls.resize(len, None);
@@ -498,15 +535,14 @@ pub fn sync_walls(
             continue;
         }
         let wall = w.walls[i];
-        let t = wall_transform(
-            cells(wall.seg.x0, wall.seg.y0),
-            cells(wall.seg.x1, wall.seg.y1),
-        );
+        let Some(seg) = w.standing(&wall) else {
+            continue;
+        };
         let e = commands
-            .spawn((t, Visibility::Inherited, OnArena))
+            .spawn((draw(&seg), Visibility::Inherited, OnArena))
             .with_children(|c| wall_parts(c, &kit, wall.owner))
             .id();
-        st.walls[i] = Some((e, wall.seg, wall.owner));
+        st.walls[i] = Some((e, wall, seg));
     }
 }
 
@@ -562,14 +598,18 @@ pub fn sync_riders(
         let Some(c) = w.cycles.get(usize::from(o.0)) else {
             continue;
         };
-        let (Some((pos, dir)), true) = (s.rider_at(o.0), c.alive) else {
+        let (Some((pos, dir)), Some(laid)) = (s.rider_at(o.0), w.laying(o.0)) else {
             if *vis != Visibility::Hidden {
                 *vis = Visibility::Hidden;
             }
             continue;
         };
-        // The open wall runs from the last turn to the back of the rider.
-        let tail = cells(c.tail.x, c.tail.y);
+        // The open wall runs from the last turn (or as far back as the
+        // trail stands) to the back of the rider.
+        let tail = match c.dir {
+            Dir::East | Dir::South => cells(laid.x0, laid.y0),
+            Dir::West | Dir::North => cells(laid.x1, laid.y1),
+        };
         let fwd = forward(yaw_of(dir));
         let fwd = Vec2::new(fwd.x, fwd.z);
         let room = (pos - tail).dot(fwd);

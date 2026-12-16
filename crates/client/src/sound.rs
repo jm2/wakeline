@@ -483,6 +483,7 @@ pub fn listen(
     for &(_, ev) in &s.events {
         match ev {
             Event::Go => queue.0.push(Sfx::Go),
+            Event::Respawned { player } if Some(player) == me => queue.0.push(Sfx::Go),
             Event::Turned { player } if Some(player) == me => queue.0.push(Sfx::Turn),
             Event::Crashed { player, .. } if Some(player) == me => queue.0.push(Sfx::Out),
             Event::Crashed { .. } => queue.0.push(Sfx::Crash),

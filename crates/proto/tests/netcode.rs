@@ -5,7 +5,7 @@
 //! the host's, tick for tick.
 
 use proto::{Follower, Stamped, Sync, Timeline};
-use sim::{Input, Phase, Ruleset, Tick, Turn, World};
+use sim::{Input, Mode, Phase, Ruleset, Tick, Turn, World};
 
 struct Lcg(u64);
 impl Lcg {
@@ -180,14 +180,17 @@ type Down = Result<Stamped, (Tick, u64)>;
 /// follower stamping its own inputs a frame late, inputs reaching the
 /// follower up to 300 ticks late (rollbacks across crashes and round ends),
 /// and every hash the host would send checked as it would be.
-fn bots_match(seed: u64, late: u32) -> (u32, proto::Stats) {
+fn bots_match(seed: u64, late: u32, mode: Mode) -> (u32, proto::Stats) {
     let players = 6u16;
     let start = 500;
     let rules = Ruleset {
         countdown_ms: 400,
         round_end_ms: 400,
         rounds_to_win: 0,
-        ..Ruleset::default()
+        rounds: 0,
+        time_limit_ms: 0,
+        kills_to_win: 0,
+        ..Ruleset::for_mode(mode)
     };
     let rules = Ruleset {
         arena: Ruleset::arena_for(usize::from(players), 96),
@@ -275,14 +278,32 @@ fn bots_match(seed: u64, late: u32) -> (u32, proto::Stats) {
         }
     }
     assert_eq!(f.desyncs, 0, "after {} checks", f.checked);
+    if mode == Mode::Deathmatch {
+        let w = host.world();
+        assert!(w.walls_floor > 0, "fallen walls were swept");
+        assert!(w.cycles.iter().any(|c| c.life > 0), "riders rode again");
+    }
     (f.checked, f.timeline.stats)
 }
 
 #[test]
 fn a_bot_match_stays_in_step_with_late_inputs() {
     for (seed, late) in [(1, 20), (2, 120), (3, 300)] {
-        let (checked, stats) = bots_match(seed, late);
+        let (checked, stats) = bots_match(seed, late, Mode::Standing);
         assert!(checked > 150, "{checked}");
         eprintln!("late up to {late}: {checked} checks, {stats:?}");
+    }
+}
+
+#[test]
+fn points_and_deathmatch_stay_in_step_with_late_inputs() {
+    for (seed, late, mode) in [
+        (4, 120, Mode::Points),
+        (5, 40, Mode::Deathmatch),
+        (6, 300, Mode::Deathmatch),
+    ] {
+        let (checked, stats) = bots_match(seed, late, mode);
+        assert!(checked > 150, "{checked}");
+        eprintln!("{mode:?}, late up to {late}: {checked} checks, {stats:?}");
     }
 }

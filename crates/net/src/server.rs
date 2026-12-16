@@ -164,7 +164,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
             let info = GameInfo {
                 name: cfg.name.clone(),
                 major: proto::PROTOCOL_MAJOR,
-                ruleset: "default".into(),
+                ruleset: cfg.rules.mode.key().into(),
                 free: cfg.max_riders.saturating_sub(cfg.reserved_seats),
                 seats: cfg.max_riders,
                 fingerprint,

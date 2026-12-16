@@ -17,7 +17,10 @@ use crate::hud::UiCamera;
 use crate::palette;
 use crate::scene::{self, OnArena, SceneState};
 use crate::session::{self, Mode, Options, Session, Status};
-use crate::settings::{ARENAS, NAME_MAX, Pacing, ROUNDS, Settings};
+use crate::settings::{
+    self, ARENAS, KILLS, MINUTES, NAME_MAX, POINTS_ROUNDS, Pacing, ROUNDS, Settings, TRAILS,
+};
+use sim::Mode as Game;
 
 /// Which screen the app is on.
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,7 +81,12 @@ enum Item {
     Bots,
     Level,
     Arena,
+    GameMode,
     Rounds,
+    PointsRounds,
+    Minutes,
+    Kills,
+    Trail,
     Humans,
     HostBots,
     Name,
@@ -111,9 +119,8 @@ impl Item {
     fn kind(self) -> Kind {
         use Item::*;
         match self {
-            Bots | Level | Arena | Rounds | Humans | HostBots | Volume | Camera | Pacing => {
-                Kind::Stepper
-            }
+            Bots | Level | Arena | GameMode | Rounds | PointsRounds | Minutes | Kills | Trail
+            | Humans | HostBots | Volume | Camera | Pacing => Kind::Stepper,
             Bloom | Shadows | Fullscreen | Pipelined => Kind::Toggle,
             Name | Address => Kind::Field,
             _ => Kind::Action,
@@ -214,17 +221,41 @@ impl Menu {
             _ => return,
         };
         self.open(Page::Main);
-        self.items = items(Page::Main, self);
+        self.items = items(Page::Main, self, Game::Standing);
         self.focus = self.items.iter().position(|&i| i == from).unwrap_or(0);
     }
 }
 
-fn items(page: Page, m: &Menu) -> Vec<Item> {
+/// The rows that set up a match in `game`: the mode, its targets, and
+/// the trail.
+fn match_rows(game: Game) -> Vec<Item> {
+    use Item::*;
+    let targets: &[Item] = match game {
+        Game::Standing => &[Rounds],
+        Game::Points => &[PointsRounds],
+        Game::Deathmatch => &[Minutes, Kills],
+    };
+    [GameMode]
+        .into_iter()
+        .chain(targets.iter().copied())
+        .chain([Trail])
+        .collect()
+}
+
+fn items(page: Page, m: &Menu, game: Game) -> Vec<Item> {
     use Item::*;
     match page {
         Page::Main => vec![Race, Host, Join, Settings, Quit],
-        Page::Race => vec![Bots, Level, Arena, Rounds, StartRace, Back],
-        Page::Host => vec![Humans, HostBots, Level, Arena, Rounds, StartHost, Back],
+        Page::Race => [Bots, Level, Arena]
+            .into_iter()
+            .chain(match_rows(game))
+            .chain([StartRace, Back])
+            .collect(),
+        Page::Host => [Humans, HostBots, Level, Arena]
+            .into_iter()
+            .chain(match_rows(game))
+            .chain([StartHost, Back])
+            .collect(),
         Page::Join => (0..m.found.len())
             .map(Found)
             .chain([Address, JoinAddress, Back])
@@ -248,7 +279,12 @@ fn label(item: Item, m: &Menu) -> String {
         Bots => "Bots".into(),
         Level => "Bot skill".into(),
         Arena => "Arena".into(),
+        GameMode => "Mode".into(),
         Rounds => "Rounds to win".into(),
+        PointsRounds => "Rounds".into(),
+        Minutes => "Time limit".into(),
+        Kills => "Kills to win".into(),
+        Trail => "Trail".into(),
         Humans => "Players".into(),
         HostBots => "Bots".into(),
         Name => "Your name".into(),
@@ -284,6 +320,30 @@ fn rounds_text(r: u16) -> String {
     }
 }
 
+fn trail_text(cells: u32) -> String {
+    if cells == 0 {
+        "Whole".into()
+    } else {
+        format!("{cells} cells")
+    }
+}
+
+/// What a match from these settings will be, for the Start rows.
+fn match_text(s: &Settings) -> String {
+    match s.game {
+        Game::Standing if s.rounds == 0 => "rounds without end".into(),
+        Game::Standing => format!("first to {} round wins", s.rounds),
+        Game::Points if s.points_rounds == 0 => "rounds for points, without end".into(),
+        Game::Points => format!("{} rounds for points", s.points_rounds),
+        Game::Deathmatch => match (s.minutes, s.kills) {
+            (0, 0) => "a deathmatch without end".into(),
+            (0, k) => format!("a deathmatch to {k} kills"),
+            (m, 0) => format!("a {m}-minute deathmatch"),
+            (m, k) => format!("a {m}-minute deathmatch, or first to {k} kills"),
+        },
+    }
+}
+
 /// The value at the right of a row; `editing` for the field being typed in.
 fn value(item: Item, s: &Settings, m: &Menu, editing: bool, blink: bool) -> Option<String> {
     let on = |b: bool| if b { "On" } else { "Off" }.to_string();
@@ -292,7 +352,14 @@ fn value(item: Item, s: &Settings, m: &Menu, editing: bool, blink: bool) -> Opti
         Item::Bots => s.bots.to_string(),
         Item::Level => s.level.name().into(),
         Item::Arena => format!("{0} x {0}", s.arena),
+        Item::GameMode => crate::hud::mode_name(s.game).into(),
         Item::Rounds => rounds_text(s.rounds),
+        Item::PointsRounds => rounds_text(s.points_rounds),
+        Item::Minutes if s.minutes == 0 => "None".into(),
+        Item::Minutes => format!("{} min", s.minutes),
+        Item::Kills if s.kills == 0 => "None".into(),
+        Item::Kills => s.kills.to_string(),
+        Item::Trail => trail_text(s.trail),
         Item::Humans => s.humans.to_string(),
         Item::HostBots => s.host_bots.to_string(),
         Item::Volume if s.volume == 0 => "Off".into(),
@@ -308,7 +375,11 @@ fn value(item: Item, s: &Settings, m: &Menu, editing: bool, blink: bool) -> Opti
         Item::Address => format!("{}{caret}", s.address),
         Item::Found(i) => {
             let g = m.found.get(i)?;
-            format!("{} of {} seats free", g.info.free, g.info.seats)
+            let seats = format!("{} of {} seats free", g.info.free, g.info.seats);
+            match Game::from_key(&g.info.ruleset) {
+                Some(game) => format!("{}, {seats}", crate::hud::mode_name(game)),
+                None => seats,
+            }
         }
         _ => return None,
     })
@@ -330,7 +401,28 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
         }
         .into(),
         Arena => "The arena for up to four riders. It grows with more, so everyone keeps about the same room.".into(),
+        GameMode => match s.game {
+            Game::Standing => "Rounds. The last rider standing takes the round; enough round wins take the match.".into(),
+            Game::Points => {
+                let r = sim::Ruleset::default();
+                format!(
+                    "Rounds for points: {} for every rider you outlive, {} for every kill. The most points after the last round wins.",
+                    r.points_outlive, r.points_kill
+                )
+            }
+            Game::Deathmatch => {
+                let r = sim::Ruleset::for_mode(Game::Deathmatch);
+                format!(
+                    "No rounds: crash and you ride again {} seconds later. Every kill scores; the most kills wins.",
+                    r.respawn_ms / 1000
+                )
+            }
+        },
         Rounds => "Round wins needed to take the match. Endless never stops.".into(),
+        PointsRounds => "Rounds in the match. A tie for the lead plays another. Endless never stops.".into(),
+        Minutes => "How long the deathmatch lasts. A tie for the lead plays on until it's broken.".into(),
+        Kills => "Kills that win the match before time runs out.".into(),
+        Trail => "How much of each trail stands. Shorter trails fall away behind riders and leave more open floor. Whole keeps every wall until its rider is out.".into(),
         Humans => "Seats for people, yours included. The match starts when they're all taken.".into(),
         HostBots => "Extra seats ridden by bots.".into(),
         Name if m.editing => "Type your name, then press Enter.".into(),
@@ -358,15 +450,16 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
             format!("Join this game{at}.")
         }),
         StartRace => format!(
-            "{} {} bots, first to {} round wins.",
+            "{} {} bots, {}.",
             s.bots,
             s.level.name().to_lowercase(),
-            rounds_text(s.rounds).to_lowercase()
+            match_text(s)
         ),
         StartHost => format!(
-            "Open the lobby: {} players and {} bots. Others pick it from Join LAN game{}.",
+            "Open the lobby: {} players and {} bots, {}. Others pick it from Join LAN game{}.",
             s.humans,
             s.host_bots,
+            match_text(s),
             match m.lan.first() {
                 Some(ip) => format!(", or type {ip}"),
                 None => String::new(),
@@ -432,8 +525,16 @@ pub fn setup(mut commands: Commands, cam: Res<UiCamera>) {
 }
 
 /// Rebuild the panel when the page or its items change.
-pub fn build(mut commands: Commands, mut menu: ResMut<Menu>, root: Query<Entity, With<MenuRoot>>) {
-    let want = menu.page.map(|p| items(p, &menu)).unwrap_or_default();
+pub fn build(
+    mut commands: Commands,
+    mut menu: ResMut<Menu>,
+    settings: Res<Settings>,
+    root: Query<Entity, With<MenuRoot>>,
+) {
+    let want = menu
+        .page
+        .map(|p| items(p, &menu, settings.game))
+        .unwrap_or_default();
     let key = (menu.page, want.clone());
     if menu.drawn.as_ref() == Some(&key) {
         return;
@@ -449,9 +550,12 @@ pub fn build(mut commands: Commands, mut menu: ResMut<Menu>, root: Query<Entity,
     commands.entity(root).despawn_children();
     let Some(page) = menu.page else { return };
 
+    // Long pages (a match's setup) pack their rows closer, to fit a
+    // small window.
+    let compact = menu.items.len() > 8;
     let rows = |p: &mut ChildSpawnerCommands| {
         for (i, &item) in menu.items.iter().enumerate() {
-            spawn_row(p, i, item);
+            spawn_row(p, i, item, compact);
         }
     };
     if page.overlay() {
@@ -524,6 +628,8 @@ pub fn build(mut commands: Commands, mut menu: ResMut<Menu>, root: Query<Entity,
                 width: px(500),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
+                // Centred above the footer.
+                padding: UiRect::bottom(px(40)),
                 ..default()
             },
             Pickable::IGNORE,
@@ -595,7 +701,7 @@ pub fn build(mut commands: Commands, mut menu: ResMut<Menu>, root: Query<Entity,
             c.spawn((
                 Node {
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(4),
+                    row_gap: px(if compact { 2 } else { 4 }),
                     ..default()
                 },
                 Hovered::default(),
@@ -666,14 +772,14 @@ fn help_texts(p: &mut ChildSpawnerCommands) {
     ));
 }
 
-fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item) {
+fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, compact: bool) {
     let kind = item.kind();
     let act =
         move |d: i32| observe(move |_: On<Activate>, mut m: ResMut<Menu>| m.queue.push((item, d)));
     p.spawn((
         Node {
             width: px(460),
-            height: px(42),
+            height: px(if compact { 36 } else { 42 }),
             align_items: AlignItems::Center,
             padding: UiRect::horizontal(px(12)),
             column_gap: px(14),
@@ -1054,7 +1160,15 @@ pub fn act(
             Item::HostBots => s.host_bots = step(s.host_bots, d, 0, 15),
             Item::Level => s.level = cycle(&ai::Level::ALL, s.level, d),
             Item::Arena => s.arena = cycle(&ARENAS, s.arena, d),
+            Item::GameMode => {
+                s.game = cycle(&Game::ALL, s.game, d);
+                s.trail = settings::usual_trail(s.game);
+            }
             Item::Rounds => s.rounds = cycle(&ROUNDS, s.rounds, d),
+            Item::PointsRounds => s.points_rounds = cycle(&POINTS_ROUNDS, s.points_rounds, d),
+            Item::Minutes => s.minutes = cycle(&MINUTES, s.minutes, d),
+            Item::Kills => s.kills = cycle(&KILLS, s.kills, d),
+            Item::Trail => s.trail = cycle(&TRAILS, s.trail, d),
             Item::Volume => s.volume = step(usize::from(s.volume), d, 0, 10) as u8,
             Item::Camera => s.camera = cycle(&crate::settings::CamMode::ALL, s.camera, d),
             Item::Pacing => s.pacing = cycle(&Pacing::ALL, s.pacing, d),
@@ -1130,7 +1244,7 @@ fn options(s: &Settings) -> Options {
         seed: session::time_seed(),
         level: s.level,
         arena: s.arena,
-        rounds: s.rounds,
+        rules: settings::match_rules(s),
         autoplay: false,
     }
 }
@@ -1271,7 +1385,7 @@ mod tests {
             Page::Paused,
             Page::Result,
         ] {
-            let it = items(p, &m);
+            let it = items(p, &m, Game::Deathmatch);
             assert!(
                 it.iter()
                     .any(|i| matches!(i, Item::Back | Item::Quit | Item::Resume | Item::MainMenu)),

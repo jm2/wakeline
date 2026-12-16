@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::Tick;
 use crate::geom::{Dir, Pos, Seg, Turn, UNIT};
 use crate::hash::Fnv;
-use crate::rules::{Ruleset, Tuned};
+use crate::rules::{Mode, Ruleset, Tuned};
 
 /// What a player can do. Turns are the game; the brake is held; retiring
 /// leaves the match (a disconnect, or quitting).
@@ -54,6 +54,10 @@ pub enum Event {
         killer: Option<u16>,
         at: Pos,
     },
+    /// A rider rides again (deathmatch).
+    Respawned {
+        player: u16,
+    },
     /// The round has gone on long enough that cruising speed starts to
     /// rise (see [`World::cruise`]).
     SpeedUp,
@@ -70,8 +74,11 @@ pub enum Event {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct PlayerState {
+    /// Round wins, points or kills, as the mode counts them.
     pub score: u16,
     pub kills: u16,
+    /// Times out, for whatever reason.
+    pub deaths: u16,
     /// Still in the match (retired players sit out the rounds left).
     pub active: bool,
     /// The brake is held.
@@ -104,6 +111,12 @@ pub struct Cycle {
     pub died: Tick,
     /// Whose wall the rider hit (its own included); None for the rim.
     pub killer: Option<u16>,
+    /// Times the rider has ridden again this round; its walls carry this,
+    /// so the walls of an earlier life can fall.
+    pub life: u16,
+    /// Distance ridden this life, in sub-units, which measures how much of
+    /// the trail stands.
+    pub odo: i64,
 }
 
 impl Cycle {
@@ -117,6 +130,12 @@ impl Cycle {
 pub struct Wall {
     pub seg: Seg,
     pub owner: u16,
+    /// The owner's life when it laid this wall.
+    pub life: u16,
+    /// The heading it was laid in, and the owner's odometer at the end it
+    /// laid first, for trimming the trail.
+    pub dir: Dir,
+    pub odo: i64,
 }
 
 /// What a ray hit.
@@ -172,6 +191,43 @@ pub struct World {
 
 /// Side of a spatial-index bucket.
 const BUCKET: i64 = 8 * UNIT;
+
+/// How often fallen walls may be swept from the index (ticks), and how many
+/// must have fallen first.
+const SWEEP_EVERY: u32 = 1024;
+const SWEEP_MIN: usize = 256;
+
+/// The room, in cells, a respawn looks for around itself.
+const SPAWN_ROOM: i64 = 24;
+
+/// `seg`, laid heading `dir`, less `by` from the end laid first; None if
+/// that's all of it.
+fn trimmed(seg: Seg, dir: Dir, by: i64) -> Option<Seg> {
+    if by <= 0 {
+        return Some(seg);
+    }
+    if by >= seg.len() {
+        return None;
+    }
+    Some(match dir {
+        Dir::East => Seg {
+            x0: seg.x0 + by,
+            ..seg
+        },
+        Dir::West => Seg {
+            x1: seg.x1 - by,
+            ..seg
+        },
+        Dir::South => Seg {
+            y0: seg.y0 + by,
+            ..seg
+        },
+        Dir::North => Seg {
+            y1: seg.y1 - by,
+            ..seg
+        },
+    })
+}
 
 /// A uniform grid over the arena listing the walls in each bucket, oldest
 /// first (so undoing a wall pops it off every bucket it's in).
@@ -290,10 +346,96 @@ impl World {
         &self.walls[self.walls_floor as usize..]
     }
 
-    /// Whether a rider's walls still stand (they fall a while after it's out).
+    /// Whether the walls of a rider's current life still stand (they fall
+    /// a while after it's out).
     pub fn walls_up(&self, owner: u16) -> bool {
         let c = &self.cycles[usize::from(owner)];
         c.alive || self.tick < c.died.saturating_add(self.tuned().walls_linger)
+    }
+
+    /// The odometer reading behind which a rider's trail has fallen away,
+    /// if only the last stretch stands.
+    fn cut(&self, c: &Cycle) -> Option<i64> {
+        let trail = self.tuned().trail;
+        (trail > 0).then(|| c.odo - trail)
+    }
+
+    /// The part of a finished wall that stands, if any. Walls fall a while
+    /// after their rider is out, and at once when it rides again; with a
+    /// trail length set, only the last stretch of a trail stands. Once a
+    /// wall is down it stays down: nothing raises it again.
+    pub fn standing(&self, w: &Wall) -> Option<Seg> {
+        let c = &self.cycles[usize::from(w.owner)];
+        if w.life != c.life || !self.walls_up(w.owner) {
+            return None;
+        }
+        match self.cut(c) {
+            Some(cut) => trimmed(w.seg, w.dir, cut - w.odo),
+            None => Some(w.seg),
+        }
+    }
+
+    /// The wall a rider is laying, from its last turn to its nose, as far
+    /// as it stands (None once the rider is out).
+    pub fn laying(&self, player: u16) -> Option<Seg> {
+        let c = &self.cycles[usize::from(player)];
+        if !c.alive {
+            return None;
+        }
+        let seg = Seg::new(c.tail, c.pos);
+        match self.cut(c) {
+            Some(cut) => trimmed(seg, c.dir, cut - (c.odo - seg.len())),
+            None => Some(seg),
+        }
+    }
+
+    /// Calls `f` with every standing wall of the round, finished or being
+    /// laid, and its owner.
+    pub fn each_standing(&self, mut f: impl FnMut(Seg, u16)) {
+        for w in self.round_walls() {
+            if let Some(s) = self.standing(w) {
+                f(s, w.owner);
+            }
+        }
+        for p in 0..self.cycles.len() as u16 {
+            if let Some(s) = self.laying(p) {
+                f(s, p);
+            }
+        }
+    }
+
+    /// The tick racing began this round.
+    pub fn race_start(&self) -> Tick {
+        self.round_start + self.tuned().countdown
+    }
+
+    /// Deathmatch: ticks left before the time limit (0 in overtime).
+    pub fn time_left(&self) -> Option<u32> {
+        let limit = self.tuned().time_limit;
+        (self.rules.mode == Mode::Deathmatch && limit > 0).then(|| {
+            let end = self.race_start() + limit;
+            match self.phase {
+                Phase::Countdown { .. } => limit,
+                _ => end.saturating_sub(self.tick),
+            }
+        })
+    }
+
+    /// The player ahead, by the mode's measure: score, then fewer deaths
+    /// in a deathmatch. None if the lead is shared.
+    pub fn leader(&self) -> Option<u16> {
+        let key = |p: &PlayerState| {
+            let deaths = if self.rules.mode == Mode::Deathmatch {
+                p.deaths
+            } else {
+                0
+            };
+            (p.score, u16::MAX - deaths)
+        };
+        let best = self.players.iter().map(key).max()?;
+        let mut top = (0..self.players.len()).filter(|&p| key(&self.players[p]) == best);
+        let first = top.next()?;
+        top.next().is_none().then_some(first as u16)
     }
 
     pub fn alive(&self) -> usize {
@@ -393,21 +535,28 @@ impl World {
             Phase::Race => self.race(events),
             Phase::Over { until, winner } => {
                 if self.tick >= until {
-                    let target = self.rules.rounds_to_win;
-                    let decided = winner.is_some_and(|w| {
-                        target > 0 && self.players[usize::from(w)].score >= target
-                    });
-                    // A match for several ends when fewer than two are left.
-                    let left = self.players.iter().filter(|p| p.active).count();
-                    let deserted = left == 0 || (self.players.len() >= 2 && left < 2);
-                    if decided || deserted {
-                        let winner = if deserted && !decided {
-                            self.players.iter().position(|p| p.active).map(|p| p as u16)
-                        } else {
+                    // Some(winner) once the match is decided.
+                    let decided = match self.rules.mode {
+                        Mode::Standing => {
+                            let target = self.rules.rounds_to_win;
                             winner
-                        };
-                        self.phase = Phase::Done { winner };
-                        events.push(Event::MatchOver { winner });
+                                .filter(|&w| {
+                                    target > 0 && self.players[usize::from(w)].score >= target
+                                })
+                                .map(Some)
+                        }
+                        Mode::Points => {
+                            let rounds = self.rules.rounds;
+                            let leader = self.leader();
+                            (rounds > 0 && self.round + 1 >= rounds && leader.is_some())
+                                .then_some(leader)
+                        }
+                        Mode::Deathmatch => None,
+                    };
+                    if let Some(winner) = decided {
+                        self.finish(winner, events);
+                    } else if self.deserted() {
+                        self.finish(self.last_one(), events);
                     } else {
                         self.round += 1;
                         self.start_round();
@@ -436,6 +585,21 @@ impl World {
         self.tuned().speed_max + (self.cruise() - self.tuned().speed)
     }
 
+    /// A match for several ends when fewer than two are left in it.
+    fn deserted(&self) -> bool {
+        let left = self.players.iter().filter(|p| p.active).count();
+        left == 0 || (self.players.len() >= 2 && left < 2)
+    }
+
+    fn last_one(&self) -> Option<u16> {
+        self.players.iter().position(|p| p.active).map(|p| p as u16)
+    }
+
+    fn finish(&mut self, winner: Option<u16>, events: &mut Vec<Event>) {
+        self.phase = Phase::Done { winner };
+        events.push(Event::MatchOver { winner });
+    }
+
     fn race(&mut self, events: &mut Vec<Event>) {
         let t = self.tuned();
         // Racing starts the tick after the countdown ends.
@@ -443,6 +607,7 @@ impl World {
             events.push(Event::SpeedUp);
         }
         let n = self.cycles.len();
+        let before = self.alive();
         // Riders move one after another, in an order that rotates every
         // tick so no one wins every same-tick race to a point.
         let first = self.tick as usize % n.max(1);
@@ -453,26 +618,154 @@ impl World {
             }
         }
         let alive = self.alive();
-        let over = if self.racers >= 2 {
-            alive <= 1
-        } else {
-            alive == 0
-        };
-        if over {
-            let winner = if alive == 1 {
-                self.cycles.iter().position(|c| c.alive).map(|p| p as u16)
-            } else {
-                None
-            };
-            if let Some(w) = winner {
-                self.players[usize::from(w)].score += 1;
+        // Riders who fall on the same tick don't outlive each other.
+        if self.rules.mode == Mode::Points && alive < before {
+            let points = ((before - alive) as u16).saturating_mul(self.rules.points_outlive);
+            for p in 0..n {
+                if self.cycles[p].alive {
+                    let s = &mut self.players[p].score;
+                    *s = s.saturating_add(points);
+                }
             }
-            self.phase = Phase::Over {
-                until: self.tick + self.tuned().round_end,
-                winner,
-            };
-            events.push(Event::RoundOver { winner });
         }
+        if self.rules.mode.rounds() {
+            let over = if self.racers >= 2 {
+                alive <= 1
+            } else {
+                alive == 0
+            };
+            if over {
+                let winner = if alive == 1 {
+                    self.cycles.iter().position(|c| c.alive).map(|p| p as u16)
+                } else {
+                    None
+                };
+                if let Some(w) = winner
+                    && self.rules.mode == Mode::Standing
+                {
+                    self.players[usize::from(w)].score += 1;
+                }
+                self.phase = Phase::Over {
+                    until: self.tick + self.tuned().round_end,
+                    winner,
+                };
+                events.push(Event::RoundOver { winner });
+            }
+        } else {
+            self.deathmatch(events);
+        }
+        if self.phase == Phase::Race {
+            self.sweep();
+        }
+    }
+
+    /// Respawns, and the ends of a deathmatch: the kill target, the time
+    /// limit with a clear leader, or fewer than two left.
+    fn deathmatch(&mut self, events: &mut Vec<Event>) {
+        let respawn = self.tuned().respawn;
+        for p in 0..self.cycles.len() {
+            let c = &self.cycles[p];
+            if !c.alive && self.players[p].active && self.tick >= c.died.saturating_add(respawn) {
+                self.respawn(p as u16);
+                events.push(Event::Respawned { player: p as u16 });
+            }
+        }
+        let target = self.rules.kills_to_win;
+        let reached = target > 0 && self.players.iter().any(|p| p.score >= target);
+        let timeup = self.time_left() == Some(0);
+        let leader = self.leader();
+        if reached || (timeup && leader.is_some()) {
+            self.finish(leader, events);
+        } else if self.deserted() {
+            self.finish(self.last_one(), events);
+        }
+    }
+
+    fn respawn(&mut self, player: u16) {
+        let (pos, dir) = self.spawn_point(player);
+        let (tick, speed) = (self.tick, self.cruise());
+        let c = &mut self.cycles[usize::from(player)];
+        *c = Cycle {
+            alive: true,
+            pos,
+            dir,
+            tail: pos,
+            speed,
+            next_turn: tick,
+            died: c.died,
+            life: c.life.wrapping_add(1),
+            ..Cycle::default()
+        };
+    }
+
+    /// Where a rider rides again: the point of a coarse lattice over the
+    /// floor with the most room around it and furthest from other riders,
+    /// heading the way with the most room ahead. Ties go to the first
+    /// found, so every machine picks the same.
+    fn spawn_point(&self, player: u16) -> (Pos, Dir) {
+        let a = self.tuned().arena;
+        let cells = a / UNIT;
+        let step = (cells / 16).max(4);
+        let reach = SPAWN_ROOM * UNIT;
+        let mut best = (i64::MIN, Pos::new(a / 2, a / 2), Dir::North);
+        let mut y = step;
+        while y <= cells - step {
+            let mut x = step;
+            while x <= cells - step {
+                let p = Pos::new(x * UNIT, y * UNIT);
+                let room = Dir::ALL.map(|d| self.ray(p, d, 2 * reach).map_or(2 * reach, |h| h.0));
+                let clear = room.iter().copied().min().unwrap_or(0).min(reach);
+                let near = self
+                    .cycles
+                    .iter()
+                    .enumerate()
+                    .filter(|&(o, c)| c.alive && o != usize::from(player))
+                    .map(|(_, c)| (c.pos.x - p.x).abs() + (c.pos.y - p.y).abs())
+                    .min()
+                    .unwrap_or(i64::MAX)
+                    .min(2 * reach);
+                let mut way = 0;
+                for k in 1..4 {
+                    if room[k] > room[way] {
+                        way = k;
+                    }
+                }
+                let score = clear.min(near / 2) * 4 + room[way];
+                if score > best.0 {
+                    best = (score, p, Dir::ALL[way]);
+                }
+                x += step;
+            }
+            y += step;
+        }
+        (best.1, best.2)
+    }
+
+    /// Once fallen walls outnumber standing ones, copies the standing ones
+    /// past the end and starts the round's walls there, so the index only
+    /// holds walls that can still be hit. Like a new round, [`World::restore`]
+    /// undoes it.
+    fn sweep(&mut self) {
+        if !self.tick.is_multiple_of(SWEEP_EVERY) {
+            return;
+        }
+        let total = self.round_walls().len();
+        let up = self
+            .round_walls()
+            .iter()
+            .filter(|w| self.standing(w).is_some())
+            .count();
+        if total - up < up.max(SWEEP_MIN) {
+            return;
+        }
+        let floor = self.walls.len();
+        for i in self.walls_floor as usize..floor {
+            if self.standing(&self.walls[i]).is_some() {
+                self.walls.push(self.walls[i]);
+            }
+        }
+        self.walls_floor = floor as u32;
+        self.rebuild_grid();
     }
 
     fn ride(&mut self, player: u16, events: &mut Vec<Event>) {
@@ -536,6 +829,7 @@ impl World {
             Some((h, what)) if h - t.rubber_gap < d => {
                 let allowed = (h - t.rubber_gap).max(0);
                 c.pos = pos.ahead(dir, allowed);
+                c.odo += allowed;
                 c.rubber += d - allowed;
                 c.pinned = true;
                 if c.rubber > t.rubber {
@@ -544,6 +838,7 @@ impl World {
             }
             _ => {
                 c.pos = pos.ahead(dir, d);
+                c.odo += d;
                 c.rubber = (c.rubber - t.rubber_regen / t.hz).max(0);
             }
         }
@@ -567,7 +862,13 @@ impl World {
         let seg = Seg::new(c.tail, c.pos);
         if !seg.is_point() {
             let id = self.walls.len() as u32;
-            self.walls.push(Wall { seg, owner: player });
+            self.walls.push(Wall {
+                seg,
+                owner: player,
+                life: c.life,
+                dir: c.dir,
+                odo: c.odo - seg.len(),
+            });
             self.grid.add(id, &seg);
         }
     }
@@ -581,9 +882,18 @@ impl World {
         c.killer = killer;
         c.tail = c.pos;
         c.queue = [None; 8];
+        let me = &mut self.players[usize::from(player)];
+        me.deaths = me.deaths.saturating_add(1);
         // A kill is someone else's wall.
         if let Some(k) = killer.filter(|&k| k != player) {
-            self.players[usize::from(k)].kills += 1;
+            let points = match self.rules.mode {
+                Mode::Standing => 0,
+                Mode::Points => self.rules.points_kill,
+                Mode::Deathmatch => 1,
+            };
+            let k = &mut self.players[usize::from(k)];
+            k.kills = k.kills.saturating_add(1);
+            k.score = k.score.saturating_add(points);
         }
     }
 
@@ -617,17 +927,18 @@ impl World {
         let probe = Seg::new(from, from.ahead(dir, reach));
         self.grid.each(&probe, |id| {
             let w = &self.walls[id as usize];
-            if let Some(d) = test(&w.seg)
-                && self.walls_up(w.owner)
+            if test(&w.seg).is_some()
+                && let Some(seg) = self.standing(w)
+                && let Some(d) = test(&seg)
             {
                 offer(d, Hit::Wall(w.owner));
             }
         });
-        for (o, c) in self.cycles.iter().enumerate() {
-            if c.alive
-                && let Some(d) = test(&Seg::new(c.tail, c.pos))
+        for o in 0..self.cycles.len() as u16 {
+            if let Some(seg) = self.laying(o)
+                && let Some(d) = test(&seg)
             {
-                offer(d, Hit::Wall(o as u16));
+                offer(d, Hit::Wall(o));
             }
         }
         best
@@ -723,7 +1034,7 @@ impl World {
             Phase::Done { winner } => h.u64(4 << 40 | winner.map_or(0xffff, u64::from)),
         }
         for p in &self.players {
-            h.u64(u64::from(p.score) << 32 | u64::from(p.kills) << 16);
+            h.u64(u64::from(p.score) << 32 | u64::from(p.kills) << 16 | u64::from(p.deaths));
             h.u64(u64::from(p.active) | u64::from(p.braking) << 1);
         }
         for c in &self.cycles {
@@ -732,7 +1043,8 @@ impl World {
             ] {
                 h.i64(v);
             }
-            h.u64(u64::from(c.alive) | u64::from(c.dir.index()) << 1);
+            h.u64(u64::from(c.alive) | u64::from(c.dir.index()) << 1 | u64::from(c.life) << 8);
+            h.i64(c.odo);
             h.u64(u64::from(c.next_turn) | u64::from(c.died) << 32);
             for q in c.queue {
                 h.u64(q.map_or(0, |t| 1 + t as u64));

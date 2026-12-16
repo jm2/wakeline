@@ -86,8 +86,16 @@ pub struct Settings {
     pub level: ai::Level,
     /// Arena side (cells, for up to four riders).
     pub arena: u32,
-    /// Round wins to take a match (0: no end).
+    /// How matches are won, and each mode's target (0: no end): round
+    /// wins (last one standing), rounds (points), and minutes and kills
+    /// (deathmatch).
+    pub game: sim::Mode,
     pub rounds: u16,
+    pub points_rounds: u16,
+    pub minutes: u16,
+    pub kills: u16,
+    /// How much of each trail stands, in cells (0: all of it).
+    pub trail: u32,
     /// Hosting: people (including this player) and bots.
     pub humans: usize,
     pub host_bots: usize,
@@ -97,6 +105,27 @@ pub struct Settings {
 
 pub const ARENAS: [u32; 5] = [96, 128, 160, 224, 320];
 pub const ROUNDS: [u16; 5] = [3, 5, 7, 10, 0];
+pub const POINTS_ROUNDS: [u16; 5] = [5, 8, 10, 15, 0];
+pub const MINUTES: [u16; 5] = [3, 5, 10, 15, 0];
+pub const KILLS: [u16; 5] = [10, 20, 30, 50, 0];
+pub const TRAILS: [u32; 6] = [0, 480, 240, 120, 60, 30];
+
+/// A mode's usual trail length, in cells.
+pub fn usual_trail(mode: sim::Mode) -> u32 {
+    sim::Ruleset::for_mode(mode).trail / 1000
+}
+
+/// The rules a match from these settings is played to.
+pub fn match_rules(s: &Settings) -> sim::Ruleset {
+    sim::Ruleset {
+        rounds_to_win: s.rounds,
+        rounds: s.points_rounds,
+        time_limit_ms: u32::from(s.minutes) * 60_000,
+        kills_to_win: s.kills,
+        trail: s.trail * 1000,
+        ..sim::Ruleset::for_mode(s.game)
+    }
+}
 pub const NAME_MAX: usize = 20;
 
 impl Default for Settings {
@@ -118,7 +147,12 @@ impl Default for Settings {
             bots: 3,
             level: ai::Level::Normal,
             arena: 160,
+            game: sim::Mode::Standing,
             rounds: 5,
+            points_rounds: 8,
+            minutes: 5,
+            kills: 20,
+            trail: 0,
             humans: 2,
             host_bots: 2,
             address: String::new(),
@@ -146,6 +180,11 @@ fn path() -> Option<PathBuf> {
             .join("wakeline")
     };
     Some(dir.join("settings.txt"))
+}
+
+/// `v` if it's one of `allowed`, else `or`.
+fn pick<T: std::str::FromStr + PartialEq + Copy>(allowed: &[T], v: &str, or: T) -> T {
+    v.parse().ok().filter(|n| allowed.contains(n)).unwrap_or(or)
 }
 
 impl Settings {
@@ -198,13 +237,12 @@ impl Settings {
                         .filter(|n| ARENAS.contains(n))
                         .unwrap_or(s.arena)
                 }
-                "rounds" => {
-                    s.rounds = v
-                        .parse()
-                        .ok()
-                        .filter(|n| ROUNDS.contains(n))
-                        .unwrap_or(s.rounds)
-                }
+                "mode" => s.game = sim::Mode::from_key(v).unwrap_or(s.game),
+                "rounds" => s.rounds = pick(&ROUNDS, v, s.rounds),
+                "points_rounds" => s.points_rounds = pick(&POINTS_ROUNDS, v, s.points_rounds),
+                "minutes" => s.minutes = pick(&MINUTES, v, s.minutes),
+                "kills" => s.kills = pick(&KILLS, v, s.kills),
+                "trail" => s.trail = pick(&TRAILS, v, s.trail),
                 "humans" => s.humans = v.parse().unwrap_or(s.humans).clamp(1, 16),
                 "host_bots" => s.host_bots = v.parse().unwrap_or(s.host_bots).min(15),
                 "address" => s.address = v.chars().take(64).collect(),
@@ -216,7 +254,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "# Wakeline settings\nname = {}\nvolume = {}\ncamera = {}\nbloom = {}\nshadows = {}\npacing = {}\nfullscreen = {}\npipelined = {}\nbots = {}\nlevel = {}\narena = {}\nrounds = {}\nhumans = {}\nhost_bots = {}\naddress = {}\n",
+            "# Wakeline settings\nname = {}\nvolume = {}\ncamera = {}\nbloom = {}\nshadows = {}\npacing = {}\nfullscreen = {}\npipelined = {}\nbots = {}\nlevel = {}\narena = {}\nmode = {}\nrounds = {}\npoints_rounds = {}\nminutes = {}\nkills = {}\ntrail = {}\nhumans = {}\nhost_bots = {}\naddress = {}\n",
             self.name,
             self.volume,
             self.camera.key(),
@@ -228,7 +266,12 @@ impl Settings {
             self.bots,
             self.level.name().to_ascii_lowercase(),
             self.arena,
+            self.game.key(),
             self.rounds,
+            self.points_rounds,
+            self.minutes,
+            self.kills,
+            self.trail,
             self.humans,
             self.host_bots,
             self.address
@@ -266,7 +309,12 @@ mod tests {
             bots: 7,
             level: ai::Level::Hard,
             arena: 224,
+            game: sim::Mode::Deathmatch,
             rounds: 0,
+            points_rounds: 15,
+            minutes: 10,
+            kills: 0,
+            trail: 120,
             humans: 4,
             host_bots: 2,
             address: "192.168.1.20:47430".into(),

@@ -49,15 +49,7 @@ impl Floor {
             self.stamp = vec![0; n];
             self.fill = 0;
         }
-        for wall in w.round_walls() {
-            if w.walls_up(wall.owner) {
-                let s = wall.seg;
-                self.mark(Pos::new(s.x0, s.y0), Pos::new(s.x1, s.y1));
-            }
-        }
-        for c in w.cycles.iter().filter(|c| c.alive) {
-            self.mark(c.tail, c.pos);
-        }
+        w.each_standing(|s, _| self.mark(Pos::new(s.x0, s.y0), Pos::new(s.x1, s.y1)));
     }
 
     fn at(&self, p: Pos) -> Option<(usize, usize)> {

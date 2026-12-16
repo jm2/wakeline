@@ -36,13 +36,29 @@ The rules a round runs on:
 - **Brake**: slows the rider while held, from a charge that recharges.
 - **Rounds**: a countdown, racing until at most one rider is left, then a
   pause. A crash records whose wall was hit (the rider's own included),
-  and a kill is credited when it was someone else's. The first to
-  `rounds_to_win` round wins takes the match.
+  and a kill is credited when it was someone else's.
+- **Modes** (ADR 0009) decide how a match is won:
+  - *Last one standing*: the first to `rounds_to_win` round wins.
+  - *Points*: rounds, with `points_outlive` for every rider you outlive
+    and `points_kill` for every kill. Most points after `rounds` rounds
+    wins; a shared lead plays another.
+  - *Deathmatch*: one long round. A crashed rider rides again after
+    `respawn_ms`, at the open spot found by a search of a coarse lattice.
+    Kills score. It ends at `kills_to_win` or after `time_limit_ms`.
+- **Trail length**: with `trail` set, only the last stretch of each trail
+  stands. Each rider keeps an odometer per life. Each wall records where
+  on it the wall starts, so its standing part is worked out when needed
+  (`World::standing`, `World::laying`) and walls never change once laid.
 - **Speed-up**: once a round has raced for `ramp_after_ms` (30 s),
   cruising speed rises by `speed_ramp` (0.6 cells/s) every second, and the
   top speed rises with it, so grinding still pays. Without it, the last
   two riders could ride the rim at top speed indefinitely.
-- A fallen rider's walls stay up for `walls_linger_ms`, then go.
+- A fallen rider's walls stay up for `walls_linger_ms`, then go. Walls
+  of an earlier life go when the rider rides again.
+- **Sweeps**: once fallen walls outnumber standing ones, the standing
+  ones are copied past the end and the round's walls start there, so the
+  index only holds walls that can be hit. Rollback undoes a sweep the
+  same way it undoes a new round.
 
 `Ruleset` holds every number in real units (milli-cells, milliseconds).
 The host's ruleset goes to every client when the match starts, so the
@@ -67,12 +83,14 @@ for Easy, Normal and Hard. It keeps a margin beyond what reacting needs:
   them, it turns across their line when its wall will get there first.
 - **Hunting (Normal, Hard).** Once the round speeds up and three or fewer
   are left, it turns towards the nearest rider now and then. Hunting from
-  the start made duels a coin flip.
+  the start made duels a coin flip. In a deathmatch, where kills are the
+  score, it hunts throughout, three times as often, and looks further
+  for cut-offs.
 
 `simrun` plays bot matches headless to check balance and timing.
-`--levels normal,hard` deals the levels round the seats, and
-`--rule NAME=VALUE` overrides a rule. It reports wins and kills per seat
-by level, and the spread of round lengths.
+`--mode` picks the mode, `--levels normal,hard` deals the levels round
+the seats, and `--rule NAME=VALUE` overrides a rule. It reports wins,
+kills and deaths per seat by level, and the spread of round lengths.
 
 ## Following a match (`proto`)
 
@@ -175,14 +193,17 @@ the game ships no audio files.
 | Hard against Normal, one on one | wins about 69% of matches | `simrun --players 2 --levels normal,hard` |
 | Racing time per round, 6 riders | median 35 s, 90th percentile 46 s, longest 59 s | `simrun` |
 | Racing time per round, 16 riders | median 46 s, 90th percentile 65 s, longest 95 s | `simrun --players 16` |
+| Points match (8 rounds) | 6 riders about 5¾ minutes; 16 riders about 7½ | `simrun --mode points` |
+| Tick cost, deathmatch | ~1.1 µs mean for 6 riders, ~4.8 µs for 16 | `simrun --mode deathmatch` |
+| Bot kills in a 5-minute deathmatch, 6 riders | Hard ~4.5, Normal ~3, Easy ~1 per rider | `simrun --mode deathmatch` |
 | Loopback input relay | median 0.4 ms, 95th percentile 0.8 ms | `net/tests/lan.rs` |
-| Netcode with late inputs | bot matches with inputs up to 300 ms late stay in step | `proto/tests/netcode.rs` |
+| Netcode with late inputs | bot matches with inputs up to 300 ms late stay in step, in every mode | `proto/tests/netcode.rs` |
 | Slow client (a frame every 150–250 ms) | no desyncs | `lan.rs` |
 
-Matches are still long with 16 riders. Round wins are spread across so
-many riders that "first to 5" can take 20 rounds or more. Scoring by
-points (kills plus survival) would fix that; it's a design choice for
-people to make once they've played.
+"First to 5" is slow with 16 riders: round wins are spread so thin that
+bot matches ran past 20 minutes. Points mode suits big fields better.
+Deathmatch's numbers (trail length, kill target) are tuned against bots,
+who mostly crash on their own; people will want them looked at again.
 
 The Hard bot's flood fill costs most of the tick time at 16 riders. It
 runs only when a bot must decide, which keeps the cost bounded.

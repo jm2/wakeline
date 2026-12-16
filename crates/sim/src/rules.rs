@@ -7,6 +7,51 @@ use serde::{Deserialize, Serialize};
 
 use crate::geom::UNIT;
 
+/// Deathmatch's trail length, in milli-cells.
+pub const DEATHMATCH_TRAIL: u32 = 240_000;
+
+/// How a match is won (ADR 0009).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Mode {
+    /// Rounds. The last rider standing wins the round, and `rounds_to_win`
+    /// round wins take the match.
+    #[default]
+    Standing,
+    /// Rounds, scored: `points_outlive` for every rider you outlive and
+    /// `points_kill` for every kill. After `rounds` rounds the most points
+    /// wins; a shared lead plays another round.
+    Points,
+    /// One long round. A crashed rider rides again after `respawn_ms`, and
+    /// every kill scores. The match ends at `kills_to_win`, or after
+    /// `time_limit_ms` with the most kills (fewest deaths breaking a tie; a
+    /// lead still shared plays on until it isn't).
+    Deathmatch,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Standing, Mode::Points, Mode::Deathmatch];
+
+    /// Whether the match is played in rounds that end when one is left.
+    pub fn rounds(self) -> bool {
+        self != Mode::Deathmatch
+    }
+
+    /// A short name, for command lines.
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Standing => "standing",
+            Mode::Points => "points",
+            Mode::Deathmatch => "deathmatch",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Mode> {
+        Mode::ALL
+            .into_iter()
+            .find(|m| m.key().eq_ignore_ascii_case(key.trim()))
+    }
+}
+
 /// Every tunable number. Lengths and speeds are in milli-cells (1/1000 of
 /// a floor cell), times in milliseconds, factors in permille.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,13 +97,30 @@ pub struct Ruleset {
     /// Shortest time between two turns. Faster presses queue up.
     pub turn_delay_ms: u32,
     pub turn_queue: u8,
-    /// How long a fallen rider's walls stay up.
+    /// How long a fallen rider's walls stay up (at most until it rides
+    /// again).
     pub walls_linger_ms: u32,
+    /// How much of a rider's trail stands, in milli-cells: only the last
+    /// stretch this long, so walls fall away behind a rider as it goes.
+    /// 0 for the whole trail.
+    pub trail: u32,
     /// Round flow.
     pub countdown_ms: u32,
     pub round_end_ms: u32,
-    /// Round wins needed to take the match (0: play forever).
+    /// How the match is won, and each mode's numbers (0 for no limit).
+    pub mode: Mode,
+    /// Standing: round wins that take the match.
     pub rounds_to_win: u16,
+    /// Points: rounds in the match, and the points for outliving a rider
+    /// and for a kill.
+    pub rounds: u16,
+    pub points_outlive: u16,
+    pub points_kill: u16,
+    /// Deathmatch: the match's length, the kills that end it sooner, and
+    /// how long a crashed rider sits out.
+    pub time_limit_ms: u32,
+    pub kills_to_win: u16,
+    pub respawn_ms: u32,
 }
 
 impl Default for Ruleset {
@@ -86,14 +148,42 @@ impl Default for Ruleset {
             turn_delay_ms: 40,
             turn_queue: 4,
             walls_linger_ms: 6_000,
+            trail: 0,
             countdown_ms: 3_000,
             round_end_ms: 3_000,
+            mode: Mode::Standing,
             rounds_to_win: 5,
+            rounds: 8,
+            points_outlive: 1,
+            points_kill: 2,
+            time_limit_ms: 300_000,
+            kills_to_win: 20,
+            respawn_ms: 2_000,
         }
     }
 }
 
 impl Ruleset {
+    /// The default ruleset for a mode. Deathmatch keeps only the last
+    /// stretch of each trail, so the floor never fills up; has no speed-up,
+    /// as no round has to end; and lets a fallen rider's walls fade before
+    /// it rides again.
+    pub fn for_mode(mode: Mode) -> Ruleset {
+        let r = Ruleset {
+            mode,
+            ..Ruleset::default()
+        };
+        match mode {
+            Mode::Standing | Mode::Points => r,
+            Mode::Deathmatch => Ruleset {
+                trail: DEATHMATCH_TRAIL,
+                speed_ramp: 0,
+                walls_linger_ms: 1_500,
+                ..r
+            },
+        }
+    }
+
     /// A bigger arena for more riders: the default side for 2 to 4, growing
     /// with the square root of the count so each rider keeps about the same
     /// floor.
@@ -132,8 +222,11 @@ impl Ruleset {
             turn_delay: ticks(self.turn_delay_ms),
             turn_queue: self.turn_queue.clamp(1, 8),
             walls_linger: ticks(self.walls_linger_ms),
+            trail: len(self.trail),
             countdown: ticks(self.countdown_ms),
             round_end: ticks(self.round_end_ms),
+            time_limit: ticks(self.time_limit_ms),
+            respawn: ticks(self.respawn_ms).max(1),
         }
     }
 }
@@ -165,8 +258,11 @@ pub struct Tuned {
     pub turn_delay: u32,
     pub turn_queue: u8,
     pub walls_linger: u32,
+    pub trail: i64,
     pub countdown: u32,
     pub round_end: u32,
+    pub time_limit: u32,
+    pub respawn: u32,
 }
 
 pub fn isqrt(n: u64) -> u64 {

@@ -41,7 +41,9 @@ pub struct Options {
     pub seed: u64,
     pub level: ai::Level,
     pub arena: u32,
-    pub rounds: u16,
+    /// The match's rules: its mode and targets (the host's own rules; a
+    /// joiner gets the host's).
+    pub rules: Ruleset,
     /// A bot rides for the player (screenshots, demos).
     pub autoplay: bool,
 }
@@ -54,7 +56,7 @@ impl Options {
             seed,
             level: ai::Level::Normal,
             arena: 128,
-            rounds: 0,
+            rules: Ruleset::default(),
             autoplay: false,
         }
     }
@@ -141,10 +143,7 @@ impl Session {
 
     pub fn start(opts: Options) -> Session {
         let mut s = Session::empty(opts.clone());
-        let rules = Ruleset {
-            rounds_to_win: opts.rounds,
-            ..Ruleset::default()
-        };
+        let rules = opts.rules.clone();
         let mixed = [ai::Level::Hard, ai::Level::Normal, ai::Level::Easy];
         let cfg = match &opts.mode {
             Mode::Solo { bots } => Some(net::ServerConfig {

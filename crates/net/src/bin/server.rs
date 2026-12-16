@@ -3,9 +3,16 @@
 //!
 //! ```text
 //! wakeline-server [--humans N] [--bots N] [--level easy|normal|hard]
-//!                 [--port P] [--name NAME] [--arena CELLS] [--rounds N]
+//!                 [--port P] [--name NAME] [--arena CELLS]
+//!                 [--mode standing|points|deathmatch] [--rounds N]
+//!                 [--minutes N] [--kills N] [--trail CELLS]
 //!                 [--window MS] [--no-advert]
 //! ```
+//!
+//! `--rounds` is the round wins that take a standing match, or the rounds
+//! in a points match; `--minutes` and `--kills` end a deathmatch; `--trail`
+//! is how much of each trail stands (0 for all of it). Each mode has its
+//! own defaults.
 
 use std::process::ExitCode;
 
@@ -30,6 +37,8 @@ fn run() -> Result<(), String> {
     let mut port = net::DEFAULT_PORT;
     let mut bots = 0usize;
     let mut level = ai::Level::Normal;
+    let mut mode = sim::Mode::Standing;
+    let (mut rounds, mut minutes, mut kills, mut trail) = (None, None, None, None);
     let mut args = std::env::args().skip(1);
     fn num<T: std::str::FromStr>(v: Option<String>, flag: &str) -> Result<T, String> {
         v.and_then(|s| s.parse().ok())
@@ -49,17 +58,41 @@ fn run() -> Result<(), String> {
             "--port" => port = num(args.next(), "--port")?,
             "--name" => cfg.name = args.next().ok_or("--name needs a name")?,
             "--arena" => cfg.arena = num(args.next(), "--arena")?,
-            "--rounds" => cfg.rules.rounds_to_win = num(args.next(), "--rounds")?,
+            "--mode" => {
+                let v = args.next().unwrap_or_default();
+                mode =
+                    sim::Mode::from_key(&v).ok_or("--mode needs standing, points or deathmatch")?;
+            }
+            "--rounds" => rounds = Some(num::<u16>(args.next(), "--rounds")?),
+            "--minutes" => minutes = Some(num::<u32>(args.next(), "--minutes")?),
+            "--kills" => kills = Some(num::<u16>(args.next(), "--kills")?),
+            "--trail" => trail = Some(num::<u32>(args.next(), "--trail")?),
             "--window" => cfg.window_ms = num(args.next(), "--window")?,
             "--no-advert" => cfg.advertise = false,
             "-h" | "--help" => {
                 return Err("usage: wakeline-server [--humans N] [--bots N] \
                             [--level easy|normal|hard] [--port P] [--name NAME] \
-                            [--arena CELLS] [--rounds N] [--window MS] [--no-advert]"
+                            [--arena CELLS] [--mode standing|points|deathmatch] \
+                            [--rounds N] [--minutes N] [--kills N] [--trail CELLS] \
+                            [--window MS] [--no-advert]"
                     .into());
             }
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    cfg.rules = sim::Ruleset::for_mode(mode);
+    if let Some(n) = rounds {
+        cfg.rules.rounds_to_win = n;
+        cfg.rules.rounds = n;
+    }
+    if let Some(m) = minutes {
+        cfg.rules.time_limit_ms = m.saturating_mul(60_000);
+    }
+    if let Some(k) = kills {
+        cfg.rules.kills_to_win = k;
+    }
+    if let Some(t) = trail {
+        cfg.rules.trail = t.saturating_mul(1000);
     }
     cfg.bots = vec![level; bots];
     cfg.bind = Some(std::net::SocketAddr::from(([0, 0, 0, 0], port)));

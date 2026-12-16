@@ -300,6 +300,53 @@ fn join_hint(reach: &[std::net::SocketAddr]) -> String {
     }
 }
 
+/// A mode's name, as menus and the HUD show it.
+pub fn mode_name(m: sim::Mode) -> &'static str {
+    match m {
+        sim::Mode::Standing => "Last one standing",
+        sim::Mode::Points => "Points",
+        sim::Mode::Deathmatch => "Deathmatch",
+    }
+}
+
+/// The standings panel's heading: where the match is, and what wins it.
+fn heading(w: &sim::World) -> String {
+    let round = w.round + 1;
+    match w.rules.mode {
+        sim::Mode::Standing => match w.rules.rounds_to_win {
+            0 => format!("ROUND {round}"),
+            to => format!("ROUND {round}    FIRST TO {to}"),
+        },
+        sim::Mode::Points => match w.rules.rounds {
+            0 => format!("ROUND {round}    POINTS"),
+            n if round > n => format!("ROUND {round}    TIE-BREAK"),
+            n => format!("ROUND {round} OF {n}    POINTS"),
+        },
+        sim::Mode::Deathmatch => {
+            let hz = w.rules.tick_hz.max(1);
+            let clock = match w.time_left() {
+                None => String::new(),
+                Some(0) => "    OVERTIME".into(),
+                Some(t) => {
+                    let s = t.div_ceil(hz);
+                    format!("    {}:{:02} LEFT", s / 60, s % 60)
+                }
+            };
+            let to = match w.rules.kills_to_win {
+                0 => String::new(),
+                k => format!("    TO {k}"),
+            };
+            format!("DEATHMATCH{clock}{to}")
+        }
+    }
+}
+
+/// Ticks as seconds to one decimal place.
+fn tenths(ticks: u32, hz: u32) -> String {
+    let t = ticks * 10 / hz.max(1);
+    format!("{}.{}", t / 10, t % 10)
+}
+
 /// The round started speeding up in the last two seconds.
 fn just_sped_up(w: &sim::World) -> bool {
     let t = w.tuned();
@@ -344,10 +391,12 @@ pub fn banner(s: &Session) -> (String, String) {
     match w.phase {
         Phase::Countdown { until } => {
             let left = until.saturating_sub(w.tick);
-            (
-                secs(left, hz).max(1).to_string(),
-                format!("Round {}", w.round + 1),
-            )
+            let sub = if w.rules.mode.rounds() {
+                format!("Round {}", w.round + 1)
+            } else {
+                mode_name(w.rules.mode).into()
+            };
+            (secs(left, hz).max(1).to_string(), sub)
         }
         Phase::Race => {
             let t = w.tuned();
@@ -366,9 +415,22 @@ pub fn banner(s: &Session) -> (String, String) {
                         Some(_) => "Your own wall".into(),
                         None => "The rim".into(),
                     };
-                    (String::new(), format!("{by}. Out until the next round."))
+                    let then = if w.rules.mode.rounds() {
+                        "Out until the next round.".to_string()
+                    } else {
+                        let back = c.died.saturating_add(t.respawn).saturating_sub(w.tick);
+                        format!("Back in {}", tenths(back, hz))
+                    };
+                    (String::new(), format!("{by}. {then}"))
                 }
-                _ => (String::new(), String::new()),
+                _ => match w.time_left() {
+                    Some(0) => (String::new(), "Overtime: the lead is shared.".into()),
+                    Some(left) if left <= hz * 10 => (
+                        String::new(),
+                        format!("{} seconds left", secs(left, hz).max(1)),
+                    ),
+                    _ => (String::new(), String::new()),
+                },
             }
         }
         Phase::Over { until, winner } => {
@@ -427,12 +489,7 @@ pub fn update(
         }
     }
     if let Some(w) = world {
-        let to = w.rules.rounds_to_win;
-        let head = if to > 0 {
-            format!("ROUND {}    FIRST TO {to}", w.round + 1)
-        } else {
-            format!("ROUND {}", w.round + 1)
-        };
+        let head = heading(w);
         if let Ok(mut t) = texts.p0().single_mut()
             && t.0 != head
         {
@@ -463,7 +520,11 @@ pub fn update(
             let Some(p) = w.players.get(r.0) else {
                 continue;
             };
-            let v = format!("{}   {} kills", p.score, p.kills);
+            let v = match w.rules.mode {
+                sim::Mode::Standing => format!("{}   {} kills", p.score, p.kills),
+                sim::Mode::Points => format!("{} pts   {} kills", p.score, p.kills),
+                sim::Mode::Deathmatch => format!("{} kills   {} out", p.kills, p.deaths),
+            };
             if t.0 != v {
                 t.0 = v;
             }
@@ -649,6 +710,30 @@ mod tests {
         assert!(at(&mut w, 30_000));
         assert!(at(&mut w, 31_999));
         assert!(!at(&mut w, 32_000));
+    }
+
+    #[test]
+    fn the_heading_says_what_wins_the_match() {
+        let world = |mode| {
+            let mut w = sim::World::new(sim::Ruleset::for_mode(mode), 2, 0);
+            let mut ev = Vec::new();
+            while w.phase != Phase::Race {
+                w.step(&mut ev);
+            }
+            w
+        };
+        let mut w = world(sim::Mode::Standing);
+        assert_eq!(heading(&w), "ROUND 1    FIRST TO 5");
+        w = world(sim::Mode::Points);
+        assert_eq!(heading(&w), "ROUND 1 OF 8    POINTS");
+        w.round = 8;
+        assert_eq!(heading(&w), "ROUND 9    TIE-BREAK");
+        w = world(sim::Mode::Deathmatch);
+        assert_eq!(heading(&w), "DEATHMATCH    5:00 LEFT    TO 20");
+        w.tick += 299_001;
+        assert_eq!(heading(&w), "DEATHMATCH    0:01 LEFT    TO 20");
+        w.tick += 1_000;
+        assert_eq!(heading(&w), "DEATHMATCH    OVERTIME    TO 20");
     }
 
     #[test]

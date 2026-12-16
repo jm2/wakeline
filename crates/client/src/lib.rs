@@ -40,9 +40,9 @@ use settings::{Pacing, Settings};
 
 pub use sound::write_all as write_sounds;
 
-pub const USAGE: &str =
-    "usage: wakeline [--bots N] [--level easy|normal|hard] [--arena N] [--rounds N]
-                [--name NAME] [--seed N]
+pub const USAGE: &str = "usage: wakeline [--bots N] [--level easy|normal|hard] [--arena N]
+                [--mode standing|points|deathmatch] [--rounds N] [--minutes N]
+                [--kills N] [--trail CELLS] [--name NAME] [--seed N]
                 [--host [--humans N] [--port P]] [--join ADDR [--fp HEX]] [--find]
                 [--pacing uncapped|smooth|vsync] [--pipelined] [--no-shadows] [--no-bloom]
                 [--camera chase|high|overhead] [--autoplay]
@@ -87,7 +87,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
     let mut port = net::DEFAULT_PORT;
     let mut level = settings.level;
     let mut arena = settings.arena;
-    let mut rounds = settings.rounds;
+    // The match setup starts from the saved one.
+    let mut setup = settings.clone();
     let mut name = settings.name.clone();
     let mut seed = None;
     let mut host = false;
@@ -123,7 +124,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
                     .ok_or("--level needs easy, normal or hard")?;
             }
             "--arena" => arena = num::<u32>(args.next(), "--arena")?.clamp(32, 1024),
-            "--rounds" => rounds = num(args.next(), "--rounds")?,
+            "--mode" => {
+                let v = args.next().unwrap_or_default();
+                setup.game =
+                    sim::Mode::from_key(&v).ok_or("--mode needs standing, points or deathmatch")?;
+                setup.trail = settings::usual_trail(setup.game);
+            }
+            "--rounds" => {
+                let n = num(args.next(), "--rounds")?;
+                setup.rounds = n;
+                setup.points_rounds = n;
+            }
+            "--minutes" => setup.minutes = num(args.next(), "--minutes")?,
+            "--kills" => setup.kills = num(args.next(), "--kills")?,
+            "--trail" => setup.trail = num(args.next(), "--trail")?,
             "--name" => name = args.next().ok_or("--name needs a name")?,
             "--seed" => seed = Some(num(args.next(), "--seed")?),
             "--host" => host = true,
@@ -209,7 +223,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
             seed,
             level,
             arena,
-            rounds,
+            rules: settings::match_rules(&setup),
             autoplay: autoplay || shot.is_some(),
         }
     } else {
