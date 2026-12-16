@@ -143,13 +143,10 @@ targets the newest platform installed. `crates/android` is left out of the
 workspace's default members, so `cargo build` and `cargo test` on a desktop
 skip it. The APK holds LICENSE and THIRD-PARTY-LICENSES.txt in its assets.
 
-The APK is "fat": it carries the game for all four Android ABIs, so one
-file installs on any device. arm64-v8a and armeabi-v7a cover 64- and 32-bit
-ARM phones and tablets; x86_64 and x86 cover emulators and Chromebooks.
-`--abi` picks fewer, for a smaller, quicker build. In LAN games, 32-bit
-devices stay in step with 64-bit ones: `simrun` gives identical matches in
-every mode built for 32-bit x86 Linux as for x86_64, and the sim, bot and
-netcode tests pass there too.
+The APK is "fat": one file carries the game for both 64-bit Android ABIs,
+arm64-v8a (phones and tablets) and x86_64 (emulators and Chromebooks).
+`--abi` picks one, for a smaller, quicker build. There are no 32-bit
+builds (armeabi-v7a, x86).
 
 On Android:
 
