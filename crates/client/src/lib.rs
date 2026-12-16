@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Wakeline, the game client: everything but the command line (main.rs).
+//! Wakeline, the game client: everything but the command line (main.rs
+//! on desktops; the Android build starts it from crates/android).
 //!
 //! A frame: messages from the host, then your inputs (applied at once),
 //! then the world runs to the host's present, then the scene is drawn
@@ -16,6 +17,7 @@ mod scene;
 mod session;
 mod settings;
 mod sound;
+mod touch;
 
 use std::path::PathBuf;
 
@@ -24,6 +26,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::input::InputSystems;
+use bevy::input::keyboard::Key;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -274,6 +278,9 @@ pub fn run(cli: Launch) {
                 .disable::<bevy::audio::AudioPlugin>(),
             ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO),
         ));
+    } else if cfg!(target_os = "android") {
+        // No gamepads there yet (gilrs only logs an error).
+        app.add_plugins(plugins.disable::<bevy::gilrs::GilrsPlugin>());
     } else {
         app.add_plugins(plugins);
     }
@@ -295,7 +302,16 @@ pub fn run(cli: Launch) {
         .init_resource::<camera::Rig>()
         .init_resource::<scene::SceneState>()
         .init_resource::<sound::SoundQueue>()
-        .insert_resource(bevy::light::DirectionalLightShadowMap { size: 4096 })
+        .init_resource::<touch::Held>()
+        // Sharp shadow edges; phones keep Bevy's default size.
+        .insert_resource(bevy::light::DirectionalLightShadowMap {
+            size: if cfg!(target_os = "android") {
+                2048
+            } else {
+                4096
+            },
+        })
+        .add_systems(PreUpdate, back_is_escape.after(InputSystems))
         .add_systems(
             Startup,
             (
@@ -303,7 +319,8 @@ pub fn run(cli: Launch) {
                 scene::setup_kit,
                 sound::setup,
                 hud::setup.after(spawn_camera),
-                menu::setup.after(hud::setup),
+                touch::setup.after(hud::setup),
+                menu::setup.after(touch::setup),
             ),
         )
         .add_systems(
@@ -335,6 +352,9 @@ pub fn run(cli: Launch) {
                 menu::build,
                 menu::refresh,
                 apply_settings,
+                fit_ui,
+                soft_keyboard,
+                touch::show,
                 sound::listen,
                 sound::play,
                 sound::volume,
@@ -348,6 +368,93 @@ pub fn run(cli: Launch) {
             .add_systems(Update, take_screenshot.after(hud::update));
     }
     app.run();
+}
+
+/// The interface is laid out for at least this much room (logical px),
+/// and shrinks to fit smaller windows and screens.
+const UI_ROOM: Vec2 = Vec2::new(1280.0, 720.0);
+
+type UiRoots = Or<(
+    With<hud::HudRoot>,
+    With<menu::MenuRoot>,
+    With<touch::TouchRoot>,
+)>;
+
+/// Keeps the interface inside the part of the screen the system's bars
+/// don't cover, and shrinks it to fit smaller windows and screens (phones).
+fn fit_ui(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut scale: ResMut<UiScale>,
+    mut roots: Query<&mut Node, UiRoots>,
+) {
+    let Ok(w) = windows.single() else {
+        return;
+    };
+    // Insets in physical pixels: left, top, right, bottom.
+    let inset = safe_insets(w).unwrap_or([0.0; 4]);
+    let sf = w.scale_factor();
+    let room = Vec2::new(
+        w.width() - (inset[0] + inset[2]) / sf,
+        w.height() - (inset[1] + inset[3]) / sf,
+    );
+    let fit = (room.x / UI_ROOM.x).min(room.y / UI_ROOM.y).clamp(0.4, 1.0);
+    if (scale.0 - fit).abs() > 0.01 {
+        scale.0 = fit;
+    }
+    // UI lengths are logical pixels before the UI scale.
+    let val = |p: f32| Val::Px((p / (sf * scale.0)).round());
+    let want = inset.map(val);
+    for mut n in &mut roots {
+        if [n.left, n.top, n.right, n.bottom] != want {
+            [n.left, n.top, n.right, n.bottom] = want;
+        }
+    }
+}
+
+/// How far the system's bars reach into the window on each side (physical
+/// px: left, top, right, bottom). Only Android tells us.
+#[cfg(target_os = "android")]
+fn safe_insets(w: &Window) -> Option<[f32; 4]> {
+    let r = bevy::android::ANDROID_APP.get()?.content_rect();
+    let (pw, ph) = (w.physical_width() as i32, w.physical_height() as i32);
+    if r.right <= r.left || r.bottom <= r.top {
+        return None;
+    }
+    let side = |v: i32| v.max(0) as f32;
+    Some([
+        side(r.left),
+        side(r.top),
+        side(pw - r.right),
+        side(ph - r.bottom),
+    ])
+}
+
+#[cfg(not(target_os = "android"))]
+fn safe_insets(_: &Window) -> Option<[f32; 4]> {
+    None
+}
+
+/// Android's Back button (or back gesture) does what Esc does.
+fn back_is_escape(logical: Res<ButtonInput<Key>>, mut keys: ResMut<ButtonInput<KeyCode>>) {
+    if logical.just_pressed(Key::BrowserBack) {
+        keys.press(KeyCode::Escape);
+    }
+    if logical.just_released(Key::BrowserBack) {
+        keys.release(KeyCode::Escape);
+    }
+}
+
+/// On Android, the on-screen keyboard shows while a text field is edited.
+/// (Desktops type into fields without it.)
+fn soft_keyboard(menu: Res<Menu>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+    if !cfg!(target_os = "android") || !menu.is_changed() {
+        return;
+    }
+    for mut w in &mut windows {
+        if w.ime_enabled != menu.editing() {
+            w.ime_enabled = menu.editing();
+        }
+    }
 }
 
 fn present_mode(s: &Settings) -> PresentMode {

@@ -1,0 +1,20 @@
+[package]
+name = "wakeline-android"
+description = "Wakeline for Android: the client as the native library an app loads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# libwakeline.so, which the app's manifest names (scripts/build-android.sh).
+[lib]
+name = "wakeline"
+crate-type = ["cdylib"]
+
+[dependencies]
+client = { path = "../client" }
+bevy = { version = "0.20", features = ["android-native-activity"] }
+
+[lints]
+workspace = true

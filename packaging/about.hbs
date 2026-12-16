@@ -1,0 +1,24 @@
+Third-party software in Wakeline
+==================================
+
+Wakeline is free software under the GNU General Public License, version 3
+or later (see LICENSE). The binaries are built from it and from the Rust
+crates below, each under the licence shown. The font in the interface is
+listed at the end.
+
+{{#each overview}}
+  {{{name}}}: {{count}} crate(s)
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}}  {{crate.repository}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

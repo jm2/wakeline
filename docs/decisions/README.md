@@ -15,3 +15,4 @@ rewrite history.
 | [0007](0007-identity-and-art.md) | An original identity in nodewright's style |
 | [0008](0008-discovery.md) | LAN discovery over mDNS |
 | [0009](0009-match-modes.md) | Match modes, trail length and respawns |
+| [0010](0010-touch-controls.md) | Touch controls |

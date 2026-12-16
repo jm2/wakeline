@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Wakeline adaptive icon foreground (Android): the app icon without its
+       background, shrunk into the launcher mask's safe zone. SPDX-License-Identifier: GPL-3.0-or-later -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#16213B"/><stop offset="1" stop-color="#0A0F1E"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="22"/></filter>
+  </defs>
+  <g transform="translate(512 512) scale(0.62) translate(-512 -512)">
+    <g stroke="#25314F" stroke-width="8" stroke-linecap="round"><line x1="212" y1="132" x2="212" y2="892"/><line x1="412" y1="132" x2="412" y2="892"/><line x1="612" y1="132" x2="612" y2="892"/><line x1="812" y1="132" x2="812" y2="892"/><line x1="132" y1="212" x2="892" y2="212"/><line x1="132" y1="412" x2="892" y2="412"/><line x1="132" y1="612" x2="892" y2="612"/><line x1="132" y1="812" x2="892" y2="812"/></g>
+    <!-- The cyan rider, heading north into the orange wall. -->
+    <path d="M612 892 V520" fill="none" stroke="#3CC8E8" stroke-width="44" stroke-linecap="round" filter="url(#glow)" opacity="0.8"/>
+    <path d="M612 892 V520" fill="none" stroke="#3CC8E8" stroke-width="24" stroke-linecap="round"/>
+    <path d="M612 456 L652 496 L612 536 L572 496 Z" fill="#3CC8E8" filter="url(#glow)" opacity="0.8"/>
+    <path d="M612 456 L652 496 L612 536 L572 496 Z" fill="#BFEFFF" stroke="#3CC8E8" stroke-width="12" stroke-linejoin="round"/>
+    <!-- The orange rider: up, then a turn east across the cyan one's path. -->
+    <path d="M212 892 V412 H752" fill="none" stroke="#F2A93B" stroke-width="48" stroke-linejoin="round" stroke-linecap="round" filter="url(#glow)" opacity="0.9"/>
+    <path d="M212 892 V412 H752" fill="none" stroke="#F2A93B" stroke-width="26" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M762 352 L822 412 L762 472 L702 412 Z" fill="#F2A93B" filter="url(#glow)" opacity="0.9"/>
+    <path d="M762 352 L822 412 L762 472 L702 412 Z" fill="#FFF3DC" stroke="#F2A93B" stroke-width="14" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -182,6 +182,11 @@ impl Menu {
         self.focus
     }
 
+    /// A text field is taking keystrokes.
+    pub fn editing(&self) -> bool {
+        self.editing
+    }
+
     pub fn open(&mut self, page: Page) {
         self.page = Some(page);
         self.focus = 0;
@@ -260,10 +265,14 @@ fn items(page: Page, m: &Menu, game: Game) -> Vec<Item> {
             .map(Found)
             .chain([Address, JoinAddress, Back])
             .collect(),
+        // Phones are always full screen.
+        Page::Settings if TOUCH => vec![
+            Name, Volume, Camera, Bloom, Shadows, Pacing, Pipelined, Back,
+        ],
         Page::Settings => vec![
             Name, Volume, Camera, Bloom, Shadows, Pacing, Fullscreen, Pipelined, Back,
         ],
-        Page::Paused => vec![Resume, MainMenu, Quit],
+        Page::Paused => vec![Resume, Camera, MainMenu, Quit],
         Page::Result => vec![MainMenu, Quit],
     }
 }
@@ -310,7 +319,14 @@ fn label(item: Item, m: &Menu) -> String {
     }
 }
 
-const KEYS_HINT: &str = "Up/Down choose    Left/Right change    Enter select    Esc back";
+// Touch screens get their own wording for the controls.
+const TOUCH: bool = cfg!(target_os = "android");
+const KEYS_HINT: &str = if TOUCH {
+    "Tap to choose    < > change    Back: back"
+} else {
+    "Up/Down choose    Left/Right change    Enter select    Esc back"
+};
+const DONE_TYPING: &str = if TOUCH { "tap it again" } else { "press Enter" };
 
 fn rounds_text(r: u16) -> String {
     if r == 0 {
@@ -425,9 +441,13 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
         Trail => "How much of each trail stands. Shorter trails fall away behind riders and leave more open floor. Whole keeps every wall until its rider is out.".into(),
         Humans => "Seats for people, yours included. The match starts when they're all taken.".into(),
         HostBots => "Extra seats ridden by bots.".into(),
-        Name if m.editing => "Type your name, then press Enter.".into(),
-        Name => "Shown to the other riders. Select it to change it.".into(),
+        Name if m.editing => format!("Type your name, then {DONE_TYPING}."),
+        Name => format!(
+            "Shown to the other riders. {} it to change it.",
+            if TOUCH { "Tap" } else { "Select" }
+        ),
         Volume => "How loud the game's sounds are.".into(),
+        Camera if TOUCH => "Chase rides low behind you, High chase sees more of the field, Overhead looks straight down.".into(),
         Camera => "Chase rides low behind you, High chase sees more of the field, Overhead looks straight down. C changes it while you ride.".into(),
         Bloom => "The glow around walls and lights. Turn it off for speed.".into(),
         Shadows => "Shadows from the key light. Turn them off for speed on older hardware.".into(),
@@ -439,7 +459,7 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
         .into(),
         Fullscreen => "Borderless fullscreen on the current display.".into(),
         Pipelined => "Draws one frame while working out the next: more frames per second, one frame more latency. Takes effect when Wakeline next starts.".into(),
-        Address if m.editing => "Type the host's address, then press Enter.".into(),
+        Address if m.editing => format!("Type the host's address, then {DONE_TYPING}."),
         Address => format!(
             "The host's address, like 192.168.1.20. Port {} is assumed if you leave it out.",
             net::DEFAULT_PORT
@@ -827,13 +847,14 @@ fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, compact: bool) 
         );
         match kind {
             Kind::Stepper => {
+                // Bigger targets for fingers.
                 let arrow = |d: i32| {
                     (
                         Button,
                         act(d),
                         Node {
-                            width: px(26),
-                            height: px(30),
+                            width: px(if TOUCH { 48 } else { 26 }),
+                            height: percent(100),
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             ..default()

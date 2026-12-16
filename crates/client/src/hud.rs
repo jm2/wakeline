@@ -54,7 +54,9 @@ const EDGE: Color = Color::srgba(0.30, 0.38, 0.58, 0.55);
 const ROWS: usize = 16;
 const BAR_W: f32 = 220.0;
 
-pub const CONTROLS: &str = "Left/Right or A/D turn    Down/Space brake    C camera    Esc menu";
+// Two short lines, so they stay clear of the gauges on a 1280-wide screen.
+const CONTROLS: &str = "Left/Right or A/D turn    Down/Space brake\nC camera    Esc menu";
+const TOUCH_CONTROLS: &str = "Tap a side to turn    Hold the gauges to brake\nPause button or Back: menu";
 
 fn font(size: f32) -> TextFont {
     TextFont {
@@ -246,6 +248,17 @@ pub fn setup(mut commands: Commands, cam: Res<UiCamera>) {
                         ));
                     });
                 }
+                g.spawn((
+                    Text::new("HOLD HERE TO BRAKE"),
+                    font(11.0),
+                    TextColor(palette::MUTED),
+                    Node {
+                        display: Display::None,
+                        align_self: AlignSelf::Center,
+                        ..default()
+                    },
+                    crate::touch::TouchOnly,
+                ));
             });
 
             // Frame rate, ping and controls.
@@ -469,6 +482,7 @@ pub fn update(
         Query<&mut Text, With<SpeedText>>,
         Query<&mut Text, With<Stats>>,
     )>,
+    touch: Res<crate::touch::Held>,
 ) {
     let world = s.world();
     // Before a match, the panel lists the lobby's seats instead.
@@ -681,7 +695,11 @@ pub fn update(
         }
     }
     line.push('\n');
-    line.push_str(CONTROLS);
+    line.push_str(if touch.in_use() {
+        TOUCH_CONTROLS
+    } else {
+        CONTROLS
+    });
     if let Ok(mut t) = texts.p6().single_mut()
         && t.0 != line
     {

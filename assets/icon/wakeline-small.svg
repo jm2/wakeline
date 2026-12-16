@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Wakeline app icon, simplified for 16-32 px. SPDX-License-Identifier: GPL-3.0-or-later -->
+  <rect x="0" y="0" width="1024" height="1024" rx="160" fill="#0E1528"/>
+  <path d="M620 960 V600" fill="none" stroke="#3CC8E8" stroke-width="110"/>
+  <path d="M190 960 V360 H700" fill="none" stroke="#F2A93B" stroke-width="130" stroke-linejoin="miter"/>
+  <path d="M760 200 L920 360 L760 520 L600 360 Z" fill="#FFF3DC" stroke="#F2A93B" stroke-width="40" stroke-linejoin="round"/>
+</svg>

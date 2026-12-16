@@ -66,6 +66,10 @@ cargo run --release
 A release build is worth the wait: an unoptimised Bevy build runs slowly.
 Debug builds already optimise dependencies (see `Cargo.toml`).
 
+[docs/building.md](docs/building.md) covers Windows and macOS, the release
+archives (`scripts/package.sh`), the Android app
+(`scripts/build-android.sh`) and the icons.
+
 ## Playing
 
 | Action | Keys | Mouse / gamepad |
@@ -77,13 +81,18 @@ Debug builds already optimise dependencies (see `Cargo.toml`).
 
 Every press counts: two quick taps make two turns, even within one frame.
 
+On a touch screen (Android, or a desktop touch screen), tap the left or
+right half of the screen to turn, hold the speed gauges to brake, and use
+the pause button or Back for the menu.
+
 **Quick race** puts you against bots on this computer. **Host LAN game**
 opens a game other people on the network can join. **Join LAN game** lists
 the games it finds, or takes an address. If a network blocks discovery,
 type the address the host's lobby shows.
 
-Settings are saved to `~/.config/wakeline/settings.txt`. Set
-`WAKELINE_CONFIG` to use a different folder.
+Settings are saved to `~/.config/wakeline/settings.txt` (on Linux; see
+[docs/building.md](docs/building.md) for the others). Set `WAKELINE_CONFIG`
+to use a different folder.
 
 ### Frame pacing
 
@@ -133,9 +142,11 @@ Games listen on UDP port 47430 by default.
 | `net` | The authoritative server (embeddable), QUIC links, TLS pinning, mDNS discovery. |
 | `client` | The Bevy game: scene, camera, HUD, menus, sound, input. |
 | `tools` | `simrun`: headless bot matches for balance checks and timing. |
+| `android` | The client as an Android library (not built by default). |
 
-Only `client` depends on Bevy. Everything the game decides lives in `sim`,
-so the server and tools build without a graphics stack.
+Only `client` (and `android`, which wraps it) depends on Bevy. Everything
+the game decides lives in `sim`, so the server and tools build without a
+graphics stack.
 
 [docs/design.md](docs/design.md) explains how the pieces fit together, and
 [docs/decisions](docs/decisions) records the choices behind them.

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Wakeline.app (scripts/bundle-macos.sh fills in @VERSION@). -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Wakeline</string>
+  <key>CFBundleDisplayName</key><string>Wakeline</string>
+  <!-- Placeholder until the project has a domain: see docs/building.md. -->
+  <key>CFBundleIdentifier</key><string>org.wakeline.Wakeline</string>
+  <key>CFBundleExecutable</key><string>wakeline</string>
+  <key>CFBundleIconFile</key><string>wakeline</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.arcade-games</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Free software under the GNU GPL 3.0 or later.</string>
+  <!-- LAN play: macOS asks before an app talks to the local network. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Wakeline finds and hosts games on your local network.</string>
+</dict>
+</plist>

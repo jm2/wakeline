@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wakeline
+GenericName=Arena racing game
+Comment=Ride the grid. Cut them off. Outlast them all.
+Exec=wakeline
+Icon=wakeline
+Terminal=false
+Categories=Game;ArcadeGame;ActionGame;
+Keywords=arcade;racing;snake;grid;lan;multiplayer;

@@ -1,0 +1,34 @@
+# cargo-about: the licence notices that ship with release builds
+# (scripts/package.sh). Every licence here must be compatible with
+# distributing Wakeline under GPL-3.0-or-later.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+
+# Preference order when a crate offers a choice of licences.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "MIT-0",
+    "CC0-1.0",
+    "Unlicense",
+]
+# Every platform a release targets, so one file covers them all.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+]
+
+# Our own crates are GPL-3.0-or-later; LICENSE covers them.
+[private]
+ignore = true
