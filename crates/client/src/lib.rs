@@ -351,6 +351,7 @@ pub fn run(cli: Launch) {
                 hud::update,
                 menu::build,
                 menu::refresh,
+                fullscreen_shortcut,
                 apply_settings,
                 fit_ui,
                 soft_keyboard,
@@ -473,6 +474,23 @@ fn window_mode(s: &Settings) -> WindowMode {
     } else {
         WindowMode::Windowed
     }
+}
+
+/// Alt+Enter: into or out of fullscreen, anywhere in the game. It flips
+/// the saved setting, so the Settings page agrees and it's remembered.
+fn fullscreen_shortcut(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
+    // Phones are always full screen.
+    if cfg!(target_os = "android") || !alt_enter(&keys) {
+        return;
+    }
+    settings.fullscreen = !settings.fullscreen;
+    settings.save();
+}
+
+/// Enter pressed this frame with Alt held.
+fn alt_enter(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
+        && keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
 }
 
 /// Settings changed in the menu take effect at once (pipelining aside).
@@ -614,4 +632,25 @@ fn take_screenshot(
                 exit.write(AppExit::Success);
             },
         );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_enter_needs_both_keys_and_a_fresh_enter() {
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::Enter);
+        assert!(!alt_enter(&keys), "Enter alone selects in the menu");
+
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::AltRight);
+        keys.press(KeyCode::NumpadEnter);
+        assert!(alt_enter(&keys));
+
+        // Holding both doesn't flip it again every frame.
+        keys.clear();
+        assert!(!alt_enter(&keys));
+    }
 }

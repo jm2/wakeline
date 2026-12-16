@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Build the Android app: dist/wakeline-VERSION-android.apk
-# Usage: scripts/build-android.sh [--abi arm64-v8a|x86_64]... [--profile dist|release]
-#   Default: both ABIs (phones, and x86_64 emulators), the dist profile.
+# Usage: scripts/build-android.sh [--abi ABI]... [--profile dist|release]
+#   ABIs: arm64-v8a and armeabi-v7a (phones, 64- and 32-bit), x86_64 and x86
+#   (emulators, Chromebooks). Default: all four in one "fat" APK, which
+#   installs anywhere, and the dist profile.
 # Needs the Android SDK (build-tools, a platform) and NDK, and cargo-about
 # for the licence notices; see docs/building.md. Signs with a debug key
 # unless WAKELINE_KEYSTORE is set (with WAKELINE_KEYSTORE_PASS and
@@ -18,7 +20,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
-[ ${#abis[@]} -eq 0 ] && abis=(arm64-v8a x86_64)
+[ ${#abis[@]} -eq 0 ] && abis=(arm64-v8a armeabi-v7a x86_64 x86)
 
 # The SDK: $ANDROID_HOME if it exists, else Android Studio's default place.
 sdk=${ANDROID_HOME:-}
@@ -44,14 +46,17 @@ work=target/android
 rm -rf "$work/apk"; mkdir -p "$work/apk" dist
 
 for abi in "${abis[@]}"; do
+    # Rust's target, and the NDK's name for the same (they differ for ARMv7).
     case $abi in
-    arm64-v8a) triple=aarch64-linux-android ;;
-    x86_64) triple=x86_64-linux-android ;;
-    *) echo "unknown ABI $abi (arm64-v8a, x86_64)" >&2; exit 2 ;;
+    arm64-v8a) triple=aarch64-linux-android; cc=$triple ;;
+    armeabi-v7a) triple=armv7-linux-androideabi; cc=armv7a-linux-androideabi ;;
+    x86_64) triple=x86_64-linux-android; cc=$triple ;;
+    x86) triple=i686-linux-android; cc=$triple ;;
+    *) echo "unknown ABI $abi (arm64-v8a, armeabi-v7a, x86_64, x86)" >&2; exit 2 ;;
     esac
     rustup target list --installed | grep -qx "$triple" || rustup target add "$triple"
     env=${triple//-/_}
-    clang=$llvm/$triple$api_min-clang
+    clang=$llvm/$cc$api_min-clang
     export "CARGO_TARGET_${env^^}_LINKER=$clang" "CC_$env=$clang" "CXX_$env=$clang++" "AR_$env=$llvm/llvm-ar"
     cargo build --profile "$profile" --target "$triple" -p wakeline-android
     mkdir -p "$work/apk/lib/$abi"

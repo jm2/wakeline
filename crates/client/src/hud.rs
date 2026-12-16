@@ -56,7 +56,8 @@ const BAR_W: f32 = 220.0;
 
 // Two short lines, so they stay clear of the gauges on a 1280-wide screen.
 const CONTROLS: &str = "Left/Right or A/D turn    Down/Space brake\nC camera    Esc menu";
-const TOUCH_CONTROLS: &str = "Tap a side to turn    Hold the gauges to brake\nPause button or Back: menu";
+const TOUCH_CONTROLS: &str =
+    "Tap a side to turn    Hold the gauges to brake\nPause button or Back: menu";
 
 fn font(size: f32) -> TextFont {
     TextFont {

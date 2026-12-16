@@ -457,7 +457,7 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
             crate::settings::Pacing::Vsync => "One frame per refresh. Smooth and power-saving, with the most latency.",
         }
         .into(),
-        Fullscreen => "Borderless fullscreen on the current display.".into(),
+        Fullscreen => "Borderless fullscreen on the current display. Alt+Enter switches it at any time.".into(),
         Pipelined => "Draws one frame while working out the next: more frames per second, one frame more latency. Takes effect when Wakeline next starts.".into(),
         Address if m.editing => format!("Type the host's address, then {DONE_TYPING}."),
         Address => format!(
@@ -1005,6 +1005,9 @@ pub fn navigate(
         return;
     };
 
+    // Alt+Enter switches fullscreen (lib.rs), so it neither selects nor
+    // finishes typing.
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     if menu.editing {
         let field = menu.items.get(menu.focus).copied();
         let mut done = pad(GamepadButton::South) || pad(GamepadButton::East);
@@ -1018,6 +1021,7 @@ pub fn navigate(
                 }
             };
             match &k.logical_key {
+                Key::Enter if alt => {}
                 Key::Enter | Key::Escape | Key::Tab => done = true,
                 Key::Backspace => {
                     text.pop();
@@ -1085,8 +1089,9 @@ pub fn navigate(
     let right = key(&[KeyCode::ArrowRight, KeyCode::KeyD])
         || pad(GamepadButton::DPadRight)
         || stick_dir == Some(IVec2::X);
-    let ok =
-        key(&[KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) || pad(GamepadButton::South);
+    let ok = (!alt && key(&[KeyCode::Enter, KeyCode::NumpadEnter]))
+        || key(&[KeyCode::Space])
+        || pad(GamepadButton::South);
     let back = key(&[KeyCode::Escape]) || pad(GamepadButton::East);
 
     let n = menu.items.len().max(1);

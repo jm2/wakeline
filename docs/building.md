@@ -125,7 +125,7 @@ Still open for the owner:
 ## Android
 
 ```sh
-scripts/build-android.sh      # dist/wakeline-VERSION-android.apk, for phones (arm64) and x86_64 emulators
+scripts/build-android.sh      # dist/wakeline-VERSION-android.apk, for every Android device
 scripts/build-android.sh --abi x86_64 --profile release   # quicker, for an emulator
 adb install -r dist/wakeline-VERSION-android.apk
 ```
@@ -143,6 +143,14 @@ targets the newest platform installed. `crates/android` is left out of the
 workspace's default members, so `cargo build` and `cargo test` on a desktop
 skip it. The APK holds LICENSE and THIRD-PARTY-LICENSES.txt in its assets.
 
+The APK is "fat": it carries the game for all four Android ABIs, so one
+file installs on any device. arm64-v8a and armeabi-v7a cover 64- and 32-bit
+ARM phones and tablets; x86_64 and x86 cover emulators and Chromebooks.
+`--abi` picks fewer, for a smaller, quicker build. In LAN games, 32-bit
+devices stay in step with 64-bit ones: `simrun` gives identical matches in
+every mode built for 32-bit x86 Linux as for x86_64, and the sim, bot and
+netcode tests pass there too.
+
 On Android:
 
 - **Riding by touch.** Tap the left half of the screen to turn left and the
@@ -153,11 +161,11 @@ On Android:
   camera. Desktops with touch screens get the same controls once the screen
   is touched.
 - The interface shrinks to fit the screen and keeps clear of the system
-  bars (the safe area Android reports). It's laid out for 1280×720, as on desktops,
-  so on a landscape phone (about 900×410 dp) it comes out at a little under
-  0.6 scale: the smallest text is then about 7 dp, under Android's 12 sp
-  guideline. Worth checking on a real phone. Showing it larger would need
-  the Host page, the tallest, to scroll or lose rows.
+  bars (the safe area Android reports). It's laid out for 1280×720, as on
+  desktops, so on a landscape phone (about 900×410 dp) it comes out at a
+  little under 0.6 scale: the smallest text is then about 7 dp, under
+  Android's 12 sp guideline. Worth checking on a real phone. Showing it
+  larger would need the Host page, the tallest, to scroll or lose rows.
 - Back works as Esc. Text fields bring up the on-screen keyboard; tapping
   the field again finishes it.
 - Phones are always full screen, so Settings has no Fullscreen row.
@@ -185,8 +193,9 @@ Release builds take `WAKELINE_KEYSTORE`, `WAKELINE_KEYSTORE_PASS` and
   needs keeping safe (or Google Play's app signing holding it).
 - **The package name.** `org.wakeline.wakeline` is a placeholder, like
   the macOS bundle identifier; it can't change once the app is published.
-- **Google Play** wants an Android App Bundle (`.aab`) rather than an APK.
-  bundletool can make one without Gradle. Not done yet.
+- **Google Play** isn't planned yet. It would want an Android App Bundle
+  (`.aab`), which Play splits per device, rather than the fat APK;
+  bundletool can make one without Gradle.
 
 ## Icons
 

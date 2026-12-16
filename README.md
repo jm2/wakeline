@@ -78,6 +78,7 @@ archives (`scripts/package.sh`), the Android app
 | Brake (hold) | Down, S, K, Space, Shift | Triggers, South, D-pad down |
 | Camera (chase, high, overhead) | C | North |
 | Menu | Esc | Start |
+| Fullscreen on / off | Alt+Enter | |
 
 Every press counts: two quick taps make two turns, even within one frame.
 
