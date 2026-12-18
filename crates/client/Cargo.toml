@@ -32,3 +32,73 @@ embed-resource = "3"
 # Rendering code is float maths by nature, so the client doesn't take the
 # workspace's float_arithmetic ban (that guards the deterministic sim).
 [lints.clippy]
+
+# Linux packages (release.yml; docs/building.md, "Releases"). Both programs go
+# in one package: the game and the headless server. The game links ALSA, udev
+# and Wayland ($auto finds those); it loads Vulkan, xkbcommon and the X11
+# libraries at run time, so they're named here. The licence notices are
+# written to dist/ first (scripts/notices.sh).
+[package.metadata.deb]
+name = "wakeline"
+maintainer = "John-Michael Mulesa <jmulesa@gmail.com>"
+copyright = "2026, The Wakeline authors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Every rider leaves a wall of light behind it, turns at right angles, speeds up \
+by riding close to walls, and is out when it hits one. Play against bots, or \
+host and join games on the local network with no setup. Includes \
+wakeline-server, a headless host for a spare machine."""
+section = "games"
+priority = "optional"
+depends = "$auto, libvulkan1, libxkbcommon0"
+recommends = "mesa-vulkan-drivers | vulkan-icd, libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6"
+assets = [
+  ["target/release/wakeline", "usr/bin/", "755"],
+  ["target/release/wakeline-server", "usr/bin/", "755"],
+  ["../../packaging/linux/io.github.jm2.Wakeline.desktop", "usr/share/applications/", "644"],
+  ["../../packaging/linux/io.github.jm2.Wakeline.metainfo.xml", "usr/share/metainfo/", "644"],
+  ["../../packaging/linux/icons/hicolor/16x16/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/24x24/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/32x32/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/48x48/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/64x64/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/128x128/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/256x256/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/512x512/apps/io.github.jm2.Wakeline.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+  ["../../packaging/linux/icons/hicolor/scalable/apps/io.github.jm2.Wakeline.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+  # LICENSE becomes usr/share/doc/wakeline/copyright.
+  ["../../dist/THIRD-PARTY-LICENSES.txt", "usr/share/doc/wakeline/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "wakeline"
+summary = "Arena racing on a grid of light, over the LAN"
+release = "1"
+assets = [
+  { source = "target/release/wakeline", dest = "/usr/bin/wakeline", mode = "0755" },
+  { source = "target/release/wakeline-server", dest = "/usr/bin/wakeline-server", mode = "0755" },
+  { source = "../../packaging/linux/io.github.jm2.Wakeline.desktop", dest = "/usr/share/applications/io.github.jm2.Wakeline.desktop", mode = "0644" },
+  { source = "../../packaging/linux/io.github.jm2.Wakeline.metainfo.xml", dest = "/usr/share/metainfo/io.github.jm2.Wakeline.metainfo.xml", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/16x16/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/16x16/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/24x24/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/24x24/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/32x32/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/32x32/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/48x48/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/48x48/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/64x64/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/64x64/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/128x128/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/128x128/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/256x256/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/256x256/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/512x512/apps/io.github.jm2.Wakeline.png", dest = "/usr/share/icons/hicolor/512x512/apps/io.github.jm2.Wakeline.png", mode = "0644" },
+  { source = "../../packaging/linux/icons/hicolor/scalable/apps/io.github.jm2.Wakeline.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.jm2.Wakeline.svg", mode = "0644" },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/wakeline/LICENSE", mode = "0644" },
+  { source = "../../dist/THIRD-PARTY-LICENSES.txt", dest = "/usr/share/licenses/wakeline/THIRD-PARTY-LICENSES.txt", mode = "0644" },
+]
+
+[package.metadata.generate-rpm.requires]
+vulkan-loader = "*"
+libxkbcommon = "*"
+
+[package.metadata.generate-rpm.recommends]
+mesa-vulkan-drivers = "*"
+libxkbcommon-x11 = "*"
+libX11-xcb = "*"
+libXcursor = "*"
+libXi = "*"

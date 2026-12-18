@@ -10,3 +10,10 @@
 
 # Release archives
 /dist/
+/packaging/flatpak/cargo-sources.json
+/_flatpak/
+/.flatpak-builder/
+# Signing keys never belong in the repository.
+*.jks
+*.keystore
+*.p12

@@ -51,7 +51,9 @@ fn run() -> Result<(), String> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--humans" => cfg.humans = num(args.next(), "--humans")?,
-            "--bots" => bots = num(args.next(), "--bots")?,
+            // Riders past 16 a match are never seated: past this, a number
+            // means nothing but memory.
+            "--bots" => bots = num::<usize>(args.next(), "--bots")?.min(64),
             "--level" => {
                 let v = args.next().unwrap_or_default();
                 level = ai::Level::ALL

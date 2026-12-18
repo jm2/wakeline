@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to Wakeline are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- A light-cycle game for the LAN: a deterministic simulation at 1 kHz, the host
+  ruling on every input, and clients that apply their own at once and roll back
+  for everyone else's (ADRs 0003 and 0004).
+- Three ways to win: standing (round wins), points, and a deathmatch with
+  respawns (ADR 0009).
+- Bots at three levels, and solo races against them.
+- Hosting and joining over QUIC: games found on the LAN by mDNS, or joined by
+  address, each pinned to the host's certificate (ADRs 0005 and 0008).
+- Getting back to your rider after a dropped connection, with a bot riding for
+  you meanwhile (ADR 0012).
+- Touch controls, and a phone that hosts pausing the game while it's in the
+  background (ADRs 0010 and 0011).
+- Packages for Linux (.deb, .rpm, Arch, Flatpak, AppImage), macOS, Windows and
+  Android, with the licences of every crate they contain.
+
+### Security
+
+- Limits for hostile peers on the LAN (ADR 0013). A host now caps
+  connections, stream data, message sizes and how fast each player can send.
+  A client checks every match it is sent before following it. Names and other
+  text from the network are cleaned before they are shown.

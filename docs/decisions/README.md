@@ -18,3 +18,4 @@ rewrite history.
 | [0010](0010-touch-controls.md) | Touch controls |
 | [0011](0011-phones-as-hosts.md) | Pausing a game a phone hosts |
 | [0012](0012-reconnecting.md) | Getting back in after a dropped connection |
+| [0013](0013-hostile-peers.md) | Limits for hostile peers on the LAN |

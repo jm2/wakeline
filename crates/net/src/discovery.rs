@@ -11,6 +11,10 @@ use crate::tls::Fingerprint;
 
 pub const SERVICE: &str = "_wakeline._udp.local.";
 
+/// Games a browser lists at most: anyone on the LAN can advertise, so a
+/// flood of adverts mustn't grow the list without end.
+const LISTED_MOST: usize = 64;
+
 /// What a host tells the LAN about its game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameInfo {
@@ -184,23 +188,32 @@ impl Browser {
             match ev {
                 ServiceEvent::ServiceResolved(s) => {
                     let get = |k: &str| s.get_property_val_str(k).map(str::to_string);
+                    // Shown as it reads (proto::clean_text): anyone on the
+                    // LAN can advertise anything.
+                    let name = get("name").unwrap_or_else(|| s.get_fullname().to_string());
                     let info = GameInfo {
-                        name: get("name").unwrap_or_else(|| s.get_fullname().to_string()),
+                        name: proto::clean_text(&name, 40),
                         major: get("v").and_then(|v| v.parse().ok()).unwrap_or(u16::MAX),
-                        ruleset: get("rules").unwrap_or_default(),
+                        ruleset: proto::clean_text(&get("rules").unwrap_or_default(), 16),
                         free: get("free").and_then(|v| v.parse().ok()).unwrap_or(0),
                         seats: get("seats").and_then(|v| v.parse().ok()).unwrap_or(0),
                         fingerprint: get("fp").and_then(|v| Fingerprint::from_hex(&v)),
                     };
                     let port = s.get_port();
+                    // Only addresses a game could be at.
                     let mut addrs: Vec<SocketAddr> = s
                         .get_addresses_v4()
                         .into_iter()
+                        .filter(|ip| {
+                            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+                        })
                         .map(|ip| SocketAddr::new(ip.into(), port))
                         .collect();
                     addrs.sort();
-                    self.games
-                        .insert(s.get_fullname().to_string(), Found { info, addrs });
+                    let key = s.get_fullname().to_string();
+                    if self.games.len() < LISTED_MOST || self.games.contains_key(&key) {
+                        self.games.insert(key, Found { info, addrs });
+                    }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
                     self.games.remove(&fullname);

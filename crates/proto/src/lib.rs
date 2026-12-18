@@ -33,6 +33,8 @@ pub const PROTOCOL_MINOR: u16 = 0;
 /// version, so a peer on another major still gets through to the handshake
 /// and hears why it can't join.
 pub const ALPN: &[u8] = b"wakeline/0";
+/// The longest player name, in characters.
+pub const NAME_MOST: usize = 20;
 /// World hashes are taken at ticks that are multiples of this.
 pub const HASH_EVERY: Tick = 256;
 
@@ -130,6 +132,10 @@ pub struct SeatView {
     pub stand_in: bool,
 }
 
+/// Most inputs a keyframe may carry: a few hundred milliseconds' worth
+/// from the host's history (it carries none at a match's start).
+pub const MAX_SYNC_INPUTS: usize = 4096;
+
 /// Enough to follow a match: the world at some tick, every input from then
 /// on that the host knows of, and who is who.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +150,59 @@ pub struct Sync {
     /// its rider has used (before a dropped connection, or by a bot riding
     /// for it meanwhile), so none is taken for a copy and dropped.
     pub next_seq: u32,
+}
+
+impl Sync {
+    /// Whether a keyframe from the host hangs together: its world
+    /// ([`World::check`]), and who is who for every rider in it. A follower
+    /// takes nothing else on trust from a host it can't check.
+    pub fn check(&self) -> Result<(), String> {
+        self.world.check()?;
+        let n = self.world.players.len();
+        if self.names.len() != n || self.bots.len() != n {
+            return Err("riders without names".into());
+        }
+        if self.you.is_some_and(|y| usize::from(y) >= n) {
+            return Err("a rider that isn't there".into());
+        }
+        if self.inputs.len() > MAX_SYNC_INPUTS {
+            return Err(format!("{} inputs", self.inputs.len()));
+        }
+        if self.inputs.iter().any(|s| usize::from(s.player) >= n) {
+            return Err("an input for a rider that isn't there".into());
+        }
+        Ok(())
+    }
+}
+
+/// Text from the network (names, reasons, adverts) as it's safe to show:
+/// no control characters, nor the invisible ones that reorder or hide text
+/// (bidirectional overrides, zero-width spaces), at most `max` characters,
+/// trimmed.
+pub fn clean_text(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|&c| !c.is_control() && !invisible(c))
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Format characters that change how the text around them shows, or show
+/// as nothing.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 #[derive(Debug)]
@@ -166,16 +225,33 @@ pub fn frame<T: Serialize>(msg: &T) -> Vec<u8> {
     out
 }
 
-/// The largest frame accepted (keyframes of long rounds are the biggest).
+/// The largest frame a client accepts (keyframes of long rounds are the
+/// biggest).
 pub const MAX_FRAME: usize = 16 << 20;
+/// The largest frame a host accepts: a client's messages are all small.
+pub const MAX_CLIENT_FRAME: usize = 1024;
 
 /// Splits a byte stream back into frames.
-#[derive(Default)]
 pub struct Deframer {
     buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Default for Deframer {
+    fn default() -> Deframer {
+        Deframer::with_limit(MAX_FRAME)
+    }
 }
 
 impl Deframer {
+    /// Refusing frames over `limit` bytes.
+    pub fn with_limit(limit: usize) -> Deframer {
+        Deframer {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
@@ -186,7 +262,7 @@ impl Deframer {
             return Ok(None);
         }
         let len = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
-        if len > MAX_FRAME {
+        if len > self.limit {
             return Err(DecodeError(format!("frame of {len} bytes is too large")));
         }
         if self.buf.len() < 4 + len {
@@ -239,6 +315,75 @@ mod tests {
             input: Input::Turn(sim::Turn::Right),
         });
         assert!(encode(&m).len() <= 12, "{}", encode(&m).len());
+    }
+
+    #[test]
+    fn hosts_take_only_small_frames() {
+        let mut d = Deframer::with_limit(MAX_CLIENT_FRAME);
+        d.push(&frame(&ClientMsg::Leave));
+        assert!(d.next_frame().unwrap().is_some());
+        d.push(&(MAX_CLIENT_FRAME as u32 + 1).to_le_bytes());
+        assert!(d.next_frame().is_err());
+        // A hello with the longest name and build anyone sends fits.
+        let hello = ClientMsg::Hello {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            build: "0.0.1-something".into(),
+            name: "\u{1F600}".repeat(20),
+            resume: Some([0xff; 16]),
+        };
+        assert!(frame(&hello).len() < MAX_CLIENT_FRAME / 4);
+    }
+
+    #[test]
+    fn text_from_the_network_shows_as_it_reads() {
+        assert_eq!(clean_text("  Ada\u{202E}evil\u{200B} ", 20), "Adaevil");
+        assert_eq!(clean_text("a\nb\tc\u{7}", 20), "abc");
+        assert_eq!(clean_text("Zoë 🚀", 20), "Zoë 🚀");
+        assert_eq!(clean_text(&"x".repeat(50), 20).len(), 20);
+    }
+
+    #[test]
+    fn keyframes_that_dont_hang_together_are_refused() {
+        let world = World::new(sim::Ruleset::default(), 2, 0);
+        let good = Sync {
+            world: world.compacted(),
+            inputs: vec![],
+            names: vec!["a".into(), "b".into()],
+            bots: vec![false; 2],
+            you: Some(1),
+            next_seq: 0,
+        };
+        assert!(good.check().is_ok());
+        let bad = |f: &dyn Fn(&mut Sync)| {
+            let mut s = good.clone();
+            f(&mut s);
+            s.check().is_err()
+        };
+        assert!(bad(&|s| s.world.rules.arena = u32::MAX));
+        assert!(bad(&|s| s.world.rules.tick_hz = 0));
+        assert!(bad(&|s| {
+            s.world.cycles.pop();
+        }));
+        assert!(bad(&|s| s.world.walls_floor = 1));
+        assert!(bad(
+            &|s| s.world.phase = sim::Phase::Done { winner: Some(9) }
+        ));
+        assert!(bad(&|s| s.you = Some(2)));
+        assert!(bad(&|s| {
+            s.names.pop();
+        }));
+        assert!(bad(&|s| {
+            s.inputs = vec![
+                Stamped {
+                    tick: 0,
+                    player: 5,
+                    seq: 0,
+                    input: Input::Brake(true),
+                };
+                1
+            ]
+        }));
     }
 
     #[test]

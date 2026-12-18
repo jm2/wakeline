@@ -40,7 +40,8 @@ nodewright's can't.
   returning player. One it gave out, whose rider is gone (the match ended,
   or they left on purpose), gets its holder in to watch, as anyone joining
   mid-match does. Without a token, an away rider can be rejoined under the
-  same name (an app that restarted).
+  same name (an app that restarted), from the address it left from
+  (ADR 0013).
 - The lobby message's seats say which rider each player rides, and
   whether they're away and a bot is riding for them; the standings show
   "away" or "bot riding".

@@ -67,13 +67,38 @@ pub fn server_config() -> Result<(quinn::ServerConfig, Fingerprint), String> {
     tls.alpn_protocols = vec![proto::ALPN.to_vec()];
     let quic = QuicServerConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
-    cfg.transport_config(Arc::new(transport()));
+    cfg.transport_config(Arc::new(server_transport()));
     Ok((cfg, fp))
+}
+
+/// What a host lets each client send it. A client opens one stream and
+/// sends small messages on it, and small datagrams; anything past that
+/// would only be held in the host's memory, so it isn't allowed. The host
+/// buffers a few megabytes at most for each client it sends to (keyframes
+/// are the biggest).
+fn server_transport() -> quinn::TransportConfig {
+    let mut t = transport();
+    t.max_concurrent_bidi_streams(1u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window((64u32 << 10).into())
+        .receive_window((128u32 << 10).into())
+        .datagram_receive_buffer_size(Some(64 << 10))
+        .send_window(4 << 20);
+    t
+}
+
+/// What a client lets a host send it: the one stream the match comes on,
+/// and no others.
+fn client_transport() -> quinn::TransportConfig {
+    let mut t = transport();
+    t.max_concurrent_bidi_streams(0u32.into())
+        .max_concurrent_uni_streams(1u32.into());
+    t
 }
 
 /// Shared transport settings: keep-alives so idle LAN games don't time out,
 /// and a short idle timeout so a vanished peer is noticed quickly.
-pub fn transport() -> quinn::TransportConfig {
+fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     t.max_idle_timeout(Some(
@@ -105,7 +130,7 @@ pub fn client_config(pinned: Option<Fingerprint>) -> Result<(quinn::ClientConfig
     tls.alpn_protocols = vec![proto::ALPN.to_vec()];
     let quic = QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic));
-    cfg.transport_config(Arc::new(transport()));
+    cfg.transport_config(Arc::new(client_transport()));
     Ok((cfg, seen))
 }
 

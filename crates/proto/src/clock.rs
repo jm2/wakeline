@@ -40,9 +40,11 @@ impl Clock {
         if recv_us < sent_us {
             return;
         }
+        // Wide enough for any u64, so a nonsense time can't overflow.
         let rtt = recv_us - sent_us;
-        let mid = sent_us as i64 + (rtt / 2) as i64;
-        let off = host_us as i64 - mid;
+        let mid = i128::from(sent_us) + i128::from(rtt / 2);
+        let off =
+            (i128::from(host_us) - mid).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         self.samples.push_back((rtt, off));
         if self.samples.len() > KEEP {
             self.samples.pop_front();
@@ -54,7 +56,7 @@ impl Clock {
             .map(|s| s.1)
             .unwrap_or(off);
         self.offset = Some(match self.offset {
-            Some(cur) if (best - cur).abs() <= JUMP => cur + (best - cur).clamp(-SLEW, SLEW),
+            Some(cur) if best.abs_diff(cur) <= JUMP as u64 => cur + (best - cur).clamp(-SLEW, SLEW),
             _ => best,
         });
     }
@@ -77,7 +79,8 @@ impl Clock {
 
     /// The host's time now, in microseconds.
     pub fn host_us(&self, local_us: u64) -> Option<u64> {
-        Some((local_us as i64 + self.offset?).max(0) as u64)
+        let us = i128::from(local_us) + i128::from(self.offset?);
+        Some(us.clamp(0, i128::from(u64::MAX)) as u64)
     }
 
     /// The host's tick now, and how far into it (in millionths of a tick).
@@ -98,6 +101,16 @@ pub fn us_to_tick(us: u64, hz: u32) -> Tick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonsense_from_a_host_cant_overflow() {
+        let mut c = Clock::new(1000);
+        c.sample(u64::MAX - 10, u64::MAX, u64::MAX);
+        c.sample(0, 0, 10);
+        c.sample(5, u64::MAX, 6);
+        assert!(c.host_tick(u64::MAX).is_some());
+        assert!(c.host_tick(0).is_some());
+    }
 
     #[test]
     fn the_quickest_round_trip_wins() {

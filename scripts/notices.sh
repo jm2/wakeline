@@ -13,5 +13,5 @@ command -v cargo-about >/dev/null || {
     exit 1
 }
 mkdir -p "$(dirname "$out")"
-cargo about generate -c packaging/about.toml --workspace packaging/about.hbs -o "$out"
+cargo about generate --locked -c packaging/about.toml --workspace packaging/about.hbs -o "$out"
 { printf -- '-%.0s' {1..80}; printf '\n'; cat packaging/fira-mono-OFL.txt; } >> "$out"

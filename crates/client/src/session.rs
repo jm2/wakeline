@@ -68,6 +68,11 @@ impl Options {
 /// has likely gone.
 const RETRY_FOR_US: u64 = 120_000_000;
 const RETRY_EVERY_US: u64 = 2_000_000;
+/// Places shown in a lobby, at most.
+const LOBBY_MOST: usize = 128;
+/// A keyframe further than this (in seconds) from where the clock puts the
+/// host means the clock is wrong: it's set again.
+const RESET_AFTER_S: u32 = 60;
 
 /// Trying to get back into the match after the connection dropped: since
 /// when (local µs), when to try next, and why it dropped.
@@ -191,7 +196,7 @@ impl Session {
                 name: format!("{}'s game", opts.name),
                 rules,
                 arena: opts.arena,
-                humans: *humans as u16,
+                humans: u16::try_from(*humans).unwrap_or(u16::MAX),
                 bots: vec![opts.level; *bots],
                 seed: opts.seed,
                 bind: Some(SocketAddr::from(([0, 0, 0, 0], *port))),
@@ -369,6 +374,14 @@ impl Session {
                 .into_iter()
                 .find(|g| g.info.major == proto::PROTOCOL_MAJOR && !g.addrs.is_empty());
             if let Some(g) = found {
+                // The first game found: mDNS isn't authenticated, so say
+                // which one, to check against what its host shows.
+                info!(
+                    "joining {} at {} (certificate {})",
+                    g.info.name,
+                    g.addrs[0],
+                    g.info.fingerprint.map_or("unknown".into(), |f| f.short())
+                );
                 self.link = Some(Conn::new(net::connect(
                     g.addrs[0],
                     g.info.fingerprint,
@@ -449,7 +462,7 @@ impl Session {
                     if self.retry.take().is_some() {
                         info!("back in the match");
                     }
-                    self.host_name = host;
+                    self.host_name = proto::clean_text(&host, 40);
                     self.clock = Clock::new(tick_hz);
                     self.pings = 0;
                     self.last_ping = 0;
@@ -459,9 +472,15 @@ impl Session {
                 }
                 ServerMsg::Refused { reason } => {
                     self.retry = None;
-                    self.status = Status::Closed(reason);
+                    self.status = Status::Closed(proto::clean_text(&reason, 160));
                 }
-                ServerMsg::Lobby(l) => {
+                ServerMsg::Lobby(mut l) => {
+                    // Names are shown as they read, and a lobby is only so
+                    // long (a host offers 64 places at most).
+                    l.seats.truncate(LOBBY_MOST);
+                    for seat in &mut l.seats {
+                        seat.name = proto::clean_text(&seat.name, proto::NAME_MOST + 4);
+                    }
                     let resumed = self.lobby.as_ref().is_some_and(|o| o.paused) && !l.paused;
                     self.lobby = Some(l);
                     if resumed {
@@ -473,13 +492,38 @@ impl Session {
                         self.pings_from = now + 1;
                     }
                 }
-                ServerMsg::Sync(sync) => {
+                ServerMsg::Sync(mut sync) => {
+                    // The host's clock started again from 0 between matches
+                    // (it does after weeks: its tick count would wrap), or
+                    // ours is far out some other way: set it again from
+                    // fresh pings.
+                    let hz = sync.world.rules.tick_hz.max(1);
+                    let far = self.clock.host_tick(now).is_some_and(|(t, _)| {
+                        t.abs_diff(sync.world.tick) > hz.saturating_mul(RESET_AFTER_S)
+                    });
+                    if far {
+                        self.clock.reset();
+                        self.pings = 0;
+                        self.last_ping = 0;
+                        self.pings_from = now + 1;
+                    }
+                    for n in &mut sync.names {
+                        *n = proto::clean_text(n, proto::NAME_MOST + 4);
+                    }
                     // A keyframe or a new match: either way, keep numbering
                     // inputs past every one already sent, so none is taken
                     // for a copy of an earlier one and dropped by the host.
-                    match self.follower.as_mut() {
+                    let followed = match self.follower.as_mut() {
                         Some(f) => f.resync(*sync),
-                        None => self.follower = Some(Follower::new(*sync)),
+                        None => Follower::new(*sync).map(|f| self.follower = Some(f)),
+                    };
+                    if let Err(e) = followed {
+                        warn!("the host sent a match that doesn't hang together: {e}");
+                        self.retry = None;
+                        self.link = None;
+                        self.status =
+                            Status::Closed("The host sent a match this game can't follow.".into());
+                        return;
                     }
                     let f = self.follower.as_ref().expect("just set");
                     info!(
@@ -514,12 +558,13 @@ impl Session {
                 self.link = None;
                 // A refusal already said why.
                 if !matches!(self.status, Status::Closed(_)) {
-                    self.status = Status::Closed(why);
+                    self.status = Status::Closed(proto::clean_text(&why, 160));
                 }
             }
             // The network lost the host mid-match: try to get back in
             // (ADR 0011). Before a match there's nothing to get back to.
             LinkEvent::Lost(why) => {
+                let why = proto::clean_text(&why, 160);
                 self.link = None;
                 let rejoin = self.status == Status::Racing
                     && self.token.is_some()

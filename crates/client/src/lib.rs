@@ -58,6 +58,10 @@ pub const USAGE: &str = "usage: wakeline [--bots N] [--level easy|normal|hard] [
        wakeline --write-sounds DIR    (save the game's sounds as WAV files)
 With no match options it opens the main menu.";
 
+/// The app's ID on desktops (the Flatpak's, the desktop file's name, the
+/// macOS bundle identifier).
+pub const APP_ID: &str = "io.github.jm2.Wakeline";
+
 /// How to start: the menu, or straight into a match.
 pub struct Launch {
     opts: Options,
@@ -144,8 +148,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
             direct = true;
         }
         match a.as_str() {
-            "--bots" => bots = num(args.next(), "--bots")?,
-            "--humans" => humans = num(args.next(), "--humans")?,
+            // A game takes 64 people and 16 riders a match; past these,
+            // numbers mean nothing but memory.
+            "--bots" => bots = num::<usize>(args.next(), "--bots")?.min(64),
+            "--humans" => humans = num::<usize>(args.next(), "--humans")?.min(64),
             "--level" => {
                 let v = args.next().unwrap_or_default();
                 level = ai::Level::ALL
@@ -168,7 +174,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
             "--minutes" => setup.minutes = num(args.next(), "--minutes")?,
             "--kills" => setup.kills = num(args.next(), "--kills")?,
             "--trail" => setup.trail = num(args.next(), "--trail")?,
-            "--name" => name = args.next().ok_or("--name needs a name")?,
+            "--name" => {
+                name =
+                    proto::clean_text(&args.next().ok_or("--name needs a name")?, proto::NAME_MOST)
+            }
             "--seed" => seed = Some(num(args.next(), "--seed")?),
             "--host" => host = true,
             "--port" => port = num(args.next(), "--port")?,
@@ -219,9 +228,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
             "--res" => {
                 let v = args.next().ok_or("--res needs WxH")?;
                 let (w, h) = v.split_once('x').ok_or("--res needs WxH")?;
+                let side = |v: &str| v.parse::<u32>().ok().filter(|n| (1..=16384).contains(n));
                 res = (
-                    w.parse().map_err(|_| "--res: bad width")?,
-                    h.parse().map_err(|_| "--res: bad height")?,
+                    side(w).ok_or("--res: bad width")?,
+                    side(h).ok_or("--res: bad height")?,
                 );
             }
             "--touch" => touch = true,
@@ -297,6 +307,9 @@ pub fn run(cli: Launch) {
         WindowPlugin {
             primary_window: Some(Window {
                 title: "Wakeline".into(),
+                // The Wayland app ID and X11 WM_CLASS: the desktop file's
+                // name, so the desktop shows the window with its icon.
+                name: Some(APP_ID.into()),
                 resolution: WindowResolution::new(1600, 900),
                 present_mode: present_mode(&cli.settings),
                 mode: window_mode(&cli.settings),

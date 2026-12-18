@@ -3,7 +3,10 @@
 # Render the app icons from the SVG sources in assets/icon/:
 #   wakeline.ico   Windows (16-256 px), embedded in the .exe
 #   wakeline.icns  macOS (16-1024 px), for Wakeline.app
-#   wakeline.png   1024 px, for Linux desktops (wakeline.svg ships too)
+#   wakeline.png   1024 px
+#   packaging/linux/icons/hicolor/*/apps/io.github.jm2.Wakeline.*
+#                  Linux desktops' icon theme sizes (16-512 px and the SVG),
+#                  for the deb, rpm, Arch, Flatpak and AppImage packages
 #   packaging/android/res/mipmap-*   Android launcher icons (the adaptive
 #                  icon's foreground comes from wakeline-foreground.svg)
 # The 16-32 px sizes come from wakeline-small.svg, which drops the lattice
@@ -17,6 +20,7 @@ trap 'rm -rf "$work"' EXIT
 
 if command -v magick >/dev/null; then im=magick; else im=convert; fi
 # No metadata, so re-rendering unchanged sources gives the same bytes.
+# shellcheck disable=SC2054 # the comma is ImageMagick's, inside one argument
 png=(-strip -define png:exclude-chunks=date,time)
 
 svg() { # SRC SIZE OUT
@@ -48,6 +52,14 @@ for kind, size in entries:
     body += kind.encode() + struct.pack(">I", len(png) + 8) + png
 open(out, "wb").write(b"icns" + struct.pack(">I", len(body) + 8) + body)
 PY
+
+hicolor=../../packaging/linux/icons/hicolor
+for s in 16 24 32 48 64 128 256 512; do
+    mkdir -p "$hicolor/${s}x$s/apps"
+    cp "$work/$s.png" "$hicolor/${s}x$s/apps/io.github.jm2.Wakeline.png"
+done
+mkdir -p "$hicolor/scalable/apps"
+cp wakeline.svg "$hicolor/scalable/apps/io.github.jm2.Wakeline.svg"
 
 res=../../packaging/android/res
 for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do

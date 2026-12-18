@@ -126,17 +126,14 @@ pub fn match_rules(s: &Settings) -> sim::Ruleset {
         ..sim::Ruleset::for_mode(s.game)
     }
 }
-pub const NAME_MAX: usize = 20;
+pub const NAME_MAX: usize = proto::NAME_MOST;
 
 impl Default for Settings {
     fn default() -> Self {
-        let name = ["USER", "USERNAME"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .filter(|n| !n.is_empty() && n != "root")
-            .unwrap_or_else(|| "Rider".into());
+        // Not the account's name: the name goes out to the LAN in every
+        // advert and lobby, so it's only what the player chose.
         Settings {
-            name: name.chars().take(NAME_MAX).collect(),
+            name: "Rider".into(),
             volume: 7,
             camera: CamMode::Chase,
             bloom: true,
@@ -218,7 +215,7 @@ impl Settings {
             let (k, v) = (k.trim(), v.trim());
             let flag = v == "true";
             match k {
-                "name" if !v.is_empty() => s.name = v.chars().take(NAME_MAX).collect(),
+                "name" if !v.is_empty() => s.name = proto::clean_text(v, NAME_MAX),
                 "volume" => s.volume = v.parse().unwrap_or(s.volume).min(10),
                 "camera" => {
                     s.camera = CamMode::ALL

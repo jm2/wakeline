@@ -39,6 +39,7 @@ fn run(seed: u64, max_delay: u32, ticks: Tick) -> (u64, Vec<u64>, proto::Stats) 
                 you: Some(p),
                 next_seq: 0,
             })
+            .unwrap()
         })
         .collect();
     let mut g = Lcg(seed);
@@ -163,14 +164,16 @@ fn a_keyframe_catches_a_newcomer_up() {
         }
     }
     let (w, inputs) = host.keyframe();
+    let n = w.players.len();
     let mut f = Follower::new(Sync {
         world: w,
         inputs,
-        names: vec![],
-        bots: vec![],
+        names: vec![String::new(); n],
+        bots: vec![false; n],
         you: None,
         next_seq: 0,
-    });
+    })
+    .unwrap();
     f.timeline.advance_to(host.tick());
     assert_eq!(f.timeline.world().hash(), host.world().hash());
 }
@@ -208,7 +211,8 @@ fn bots_match(seed: u64, late: u32, mode: Mode) -> (u32, proto::Stats) {
         bots: vec![true; usize::from(players)],
         you: Some(me),
         next_seq: 0,
-    });
+    })
+    .unwrap();
     let mut bots: Vec<ai::Bot> = (0..me)
         .map(|p| ai::Bot::new(p, ai::Level::ALL[usize::from(p) % 3], seed + u64::from(p)))
         .collect();

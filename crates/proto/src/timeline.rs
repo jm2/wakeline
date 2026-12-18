@@ -95,6 +95,11 @@ impl Timeline {
             .collect()
     }
 
+    /// Inputs held, from the oldest tick kept on.
+    pub fn input_count(&self) -> usize {
+        self.inputs.values().map(Vec::len).sum()
+    }
+
     /// Where a player's latest input numbering is up to.
     pub fn last_seq(&self, player: u16) -> Option<u32> {
         self.inputs

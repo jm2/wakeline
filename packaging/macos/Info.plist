@@ -5,8 +5,8 @@
 <dict>
   <key>CFBundleName</key><string>Wakeline</string>
   <key>CFBundleDisplayName</key><string>Wakeline</string>
-  <!-- Placeholder until the project has a domain: see docs/building.md. -->
-  <key>CFBundleIdentifier</key><string>org.wakeline.Wakeline</string>
+  <!-- As the Flatpak's app ID; macOS keys an app's permissions to it. -->
+  <key>CFBundleIdentifier</key><string>io.github.jm2.Wakeline</string>
   <key>CFBundleExecutable</key><string>wakeline</string>
   <key>CFBundleIconFile</key><string>wakeline</string>
   <key>CFBundlePackageType</key><string>APPL</string>

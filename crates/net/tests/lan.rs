@@ -104,8 +104,11 @@ impl Player {
                     }
                 }
                 LinkEvent::Msg(ServerMsg::Sync(s)) => match self.follower.as_mut() {
-                    Some(f) => f.resync(*s),
-                    None => self.follower = Some(Follower::new(*s)),
+                    Some(f) => f.resync(*s).expect("a keyframe that hangs together"),
+                    None => {
+                        self.follower =
+                            Some(Follower::new(*s).expect("a keyframe that hangs together"))
+                    }
                 },
                 LinkEvent::Msg(ServerMsg::Welcome { token, .. }) => self.token = Some(token),
                 LinkEvent::Msg(ServerMsg::Input(s)) => {

@@ -189,6 +189,13 @@ pub struct World {
     grid: Grid,
 }
 
+/// The most riders, the fastest tick rate and the largest arena (in
+/// cells) a world from the network may have ([`World::check`]): well past
+/// anything a host offers, and small enough to make room for.
+pub const MAX_PLAYERS: usize = 256;
+pub const MAX_TICK_HZ: u32 = 10_000;
+pub const MAX_ARENA: u32 = 8192;
+
 /// Side of a spatial-index bucket.
 const BUCKET: i64 = 8 * UNIT;
 
@@ -318,6 +325,42 @@ impl World {
         w.after_load();
         w.start_round();
         w
+    }
+
+    /// Whether a world that came over the network hangs together, before
+    /// [`World::after_load`]: everything the sim looks riders up by is in
+    /// range, and the ruleset is one it can make room for. A host's world is
+    /// otherwise taken as it is; this only keeps a hostile one from
+    /// crashing the game.
+    pub fn check(&self) -> Result<(), String> {
+        let n = self.players.len();
+        if n > MAX_PLAYERS {
+            return Err(format!("{n} riders"));
+        }
+        if self.cycles.len() != n {
+            return Err("riders and cycles differ".into());
+        }
+        if !(1..=MAX_TICK_HZ).contains(&self.rules.tick_hz) {
+            return Err(format!("{} ticks a second", self.rules.tick_hz));
+        }
+        if !(8..=MAX_ARENA).contains(&self.rules.arena) {
+            return Err(format!("an arena of {} cells", self.rules.arena));
+        }
+        if self.walls_floor as usize > self.walls.len() {
+            return Err("walls missing".into());
+        }
+        let rider = |p: u16| usize::from(p) < n;
+        let winner = match self.phase {
+            Phase::Over { winner, .. } | Phase::Done { winner } => winner,
+            Phase::Countdown { .. } | Phase::Race => None,
+        };
+        let ok = winner.is_none_or(rider)
+            && self.cycles.iter().all(|c| c.killer.is_none_or(rider))
+            && self.walls.iter().all(|w| rider(w.owner));
+        if !ok {
+            return Err("a rider that isn't there".into());
+        }
+        Ok(())
     }
 
     /// Rebuilds what isn't saved (the per-tick numbers and the index), after

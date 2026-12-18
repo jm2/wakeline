@@ -1,14 +1,29 @@
-# cargo-deny (CI): every dependency's licence must be compatible with
-# distributing Wakeline under GPL-3.0-or-later (ADR 0001). Keep `allow` in
-# step with `accepted` in packaging/about.toml, which writes the notices
-# that ship with releases.
+# cargo-deny (CI, and the daily advisories workflow): every dependency's
+# licence must be compatible with distributing Wakeline under
+# GPL-3.0-or-later (ADR 0001), and none may have a RustSec advisory. Keep
+# `allow` in step with `accepted` in packaging/about.toml, which writes the
+# notices that ship with releases.
+
+[advisories]
+# Vulnerabilities, unsoundness, yanked crates and unmaintained ones all
+# fail, unless listed here with the reason.
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # Unmaintained, not vulnerable: winit draws Wayland window decorations
+    # with it (sctk-adwaita), and only for windows the compositor leaves
+    # undecorated. It reads the fonts installed on the system.
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained font parser used by winit's Wayland decorations; no fix upstream yet" },
+]
 
 [graph]
 # Every platform a release targets.
 targets = [
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-gnu",
     "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "aarch64-linux-android",

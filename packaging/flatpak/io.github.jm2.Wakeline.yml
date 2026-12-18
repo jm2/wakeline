@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Flatpak manifest for Wakeline (release.yml builds it). To build locally:
+#   scripts/notices.sh dist/THIRD-PARTY-LICENSES.txt
+#   packaging/flatpak/cargo-sources.py Cargo.lock > packaging/flatpak/cargo-sources.json
+#   flatpak run org.flatpak.Builder --user --install --force-clean \
+#       _flatpak packaging/flatpak/io.github.jm2.Wakeline.yml
+id: io.github.jm2.Wakeline
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: wakeline
+finish-args:
+  - --share=network       # LAN play: QUIC and mDNS discovery
+  - --share=ipc           # X11 shared memory
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri          # the GPU (Vulkan)
+  - --device=input        # gamepads (Flatpak 1.15.6 and later)
+  - --socket=pulseaudio   # sound: the runtime routes ALSA to PulseAudio/PipeWire
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: wakeline
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/wakeline/cargo
+        CARGO_NET_OFFLINE: "true"
+    build-commands:
+      - cargo --offline build --release --locked --bin wakeline --bin wakeline-server
+      - install -Dm755 target/release/wakeline /app/bin/wakeline
+      - install -Dm755 target/release/wakeline-server /app/bin/wakeline-server
+      - install -Dm644 packaging/linux/io.github.jm2.Wakeline.desktop /app/share/applications/io.github.jm2.Wakeline.desktop
+      - install -Dm644 packaging/linux/io.github.jm2.Wakeline.metainfo.xml /app/share/metainfo/io.github.jm2.Wakeline.metainfo.xml
+      - for icon in packaging/linux/icons/hicolor/*/apps/io.github.jm2.Wakeline.*; do install -Dm644 "$icon" "/app/share/${icon#packaging/linux/}"; done
+    # Installed to /app/share/licenses/io.github.jm2.Wakeline/wakeline/.
+    license-files:
+      - LICENSE
+      - THIRD-PARTY-LICENSES.txt
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - dist
+          - _flatpak
+          - .flatpak-builder
+      - type: file
+        path: ../../dist/THIRD-PARTY-LICENSES.txt
+      - cargo-sources.json

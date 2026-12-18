@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Arch Linux package (release.yml). Sources: scripts/dist.sh's tarball and the
+# licence notices (scripts/notices.sh), copied beside this file.
+pkgname=wakeline
+pkgver=0.0.1
+pkgrel=1
+pkgdesc="Arena racing on a grid of light, over the LAN"
+arch=(x86_64 aarch64)
+url="https://github.com/jm2/wakeline"
+license=(GPL-3.0-or-later)
+# The game links ALSA, udev and Wayland, and loads Vulkan and xkbcommon at run
+# time; the X11 libraries only for X11 sessions.
+depends=(alsa-lib gcc-libs glibc hicolor-icon-theme libxkbcommon systemd-libs vulkan-icd-loader wayland)
+optdepends=('vulkan-driver: rendering (the driver for your graphics card)'
+            'libxkbcommon-x11: X11 sessions'
+            'libx11: X11 sessions'
+            'libxcursor: X11 sessions'
+            'libxi: X11 sessions')
+makedepends=(cargo)
+# The release profile is optimised already; makepkg's LTO and debug split stay off.
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver-source.tar.gz" THIRD-PARTY-LICENSES.txt)
+sha256sums=(SKIP SKIP)
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin wakeline --bin wakeline-server
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release -p sim -p ai -p proto
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local id=io.github.jm2.Wakeline
+  install -Dm755 target/release/wakeline "$pkgdir/usr/bin/wakeline"
+  install -Dm755 target/release/wakeline-server "$pkgdir/usr/bin/wakeline-server"
+  install -Dm644 "packaging/linux/$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+  install -Dm644 "packaging/linux/$id.metainfo.xml" "$pkgdir/usr/share/metainfo/$id.metainfo.xml"
+  for icon in packaging/linux/icons/hicolor/*/apps/$id.*; do
+    install -Dm644 "$icon" "$pkgdir/usr/share/${icon#packaging/linux/}"
+  done
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 ../THIRD-PARTY-LICENSES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES.txt"
+}

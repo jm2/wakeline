@@ -2,27 +2,42 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Build the Android app: dist/wakeline-VERSION-android.apk, or with
 # --bundle the Android App Bundle for Google Play, dist/wakeline-VERSION-android.aab
-# Usage: scripts/build-android.sh [--abi arm64-v8a|x86_64]... [--profile dist|release] [--bundle]
+# Usage: scripts/build-android.sh [--abi arm64-v8a|x86_64]... [--profile dist|release]
+#                                [--bundle] [--debug-key]
 #   Default: both ABIs in one "fat" APK (arm64 phones and tablets, x86_64
 #   emulators and Chromebooks), the dist profile. No 32-bit builds.
 # Needs the Android SDK (build-tools, a platform) and NDK, and cargo-about
-# for the licence notices; --bundle needs bundletool too ($BUNDLETOOL, the
-# path to its jar, or a bundletool command). See docs/building.md. Signs with
-# a debug key unless WAKELINE_KEYSTORE is set (with WAKELINE_KEYSTORE_PASS
-# and WAKELINE_KEY_ALIAS).
+# for the licence notices (unless dist/THIRD-PARTY-LICENSES.txt is there);
+# --bundle needs bundletool too ($BUNDLETOOL, the path to its jar, or a
+# bundletool command). See docs/building.md.
+# Signing: with WAKELINE_KEYSTORE, WAKELINE_KEYSTORE_PASS and
+# WAKELINE_KEY_ALIAS, that key (the password is passed to the signing tools
+# through the environment, never on a command line). Otherwise a debug key in
+# target/android/, which a dist or --bundle build uses only when asked with
+# --debug-key: an app signed with it can't be updated by one signed with the
+# release key, so it's for trying out, not for handing out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-abis=(); profile=dist; bundle=
+abis=(); profile=dist; bundle=; debug_key=
 while [ $# -gt 0 ]; do
     case $1 in
     --abi) abis+=("$2"); shift 2 ;;
     --profile) profile=$2; shift 2 ;;
     --bundle) bundle=1; shift ;;
+    --debug-key) debug_key=1; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
 [ ${#abis[@]} -eq 0 ] && abis=(arm64-v8a x86_64)
+if [ -n "${WAKELINE_KEYSTORE:-}" ]; then
+    [ -f "$WAKELINE_KEYSTORE" ] || { echo "WAKELINE_KEYSTORE: no file $WAKELINE_KEYSTORE" >&2; exit 1; }
+    [ -n "${WAKELINE_KEYSTORE_PASS:-}" ] || { echo "WAKELINE_KEYSTORE needs WAKELINE_KEYSTORE_PASS" >&2; exit 1; }
+    [ -n "${WAKELINE_KEY_ALIAS:-}" ] || { echo "WAKELINE_KEYSTORE needs WAKELINE_KEY_ALIAS" >&2; exit 1; }
+elif [ -z "$debug_key" ] && { [ "$profile" = dist ] || [ -n "$bundle" ]; }; then
+    echo "no release key (WAKELINE_KEYSTORE): add --debug-key to sign this build with a throwaway key for testing" >&2
+    exit 1
+fi
 
 # The SDK: $ANDROID_HOME if it exists, else Android Studio's default place.
 sdk=${ANDROID_HOME:-}
@@ -73,7 +88,7 @@ for abi in "${abis[@]}"; do
     env=${triple//-/_}
     clang=$llvm/$triple$api_min-clang
     export "CARGO_TARGET_${env^^}_LINKER=$clang" "CC_$env=$clang" "CXX_$env=$clang++" "AR_$env=$llvm/llvm-ar"
-    cargo build --profile "$profile" --target "$triple" -p wakeline-android
+    cargo build --profile "$profile" --locked --target "$triple" -p wakeline-android
     mkdir -p "$work/apk/lib/$abi"
     cp "target/$triple/$profile/libwakeline.so" "$work/apk/lib/$abi/"
     # Phones with 16 KB pages need each segment aligned to 16 KB, as NDK r28
@@ -98,8 +113,11 @@ link=("$tools/aapt2" link -I "$platform/android.jar"
 mkdir -p "$work/apk/assets"
 cp LICENSE "$work/apk/assets/"
 # The licence of every crate in the app, as the desktop archives carry
-# (scripts/notices.sh). A release must have it; a quick test build may skip it.
-if command -v cargo-about >/dev/null; then
+# (scripts/notices.sh; release.yml writes them to dist/ for every package).
+# A release must have them; a quick test build may skip them.
+if [ -s dist/THIRD-PARTY-LICENSES.txt ]; then
+    cp dist/THIRD-PARTY-LICENSES.txt "$work/apk/assets/"
+elif command -v cargo-about >/dev/null; then
     scripts/notices.sh "$work/apk/assets/THIRD-PARTY-LICENSES.txt"
 elif [ "$profile" = dist ]; then
     echo "needs cargo-about for the licence notices: cargo install cargo-about --features cli" >&2
@@ -108,13 +126,17 @@ else
     echo "warning: no cargo-about, so this build has no third-party licence notices" >&2
 fi
 
-ks=${WAKELINE_KEYSTORE:-$work/debug.keystore}
-pass=${WAKELINE_KEYSTORE_PASS:-android}
-alias=${WAKELINE_KEY_ALIAS:-androiddebugkey}
-if [ ! -f "$ks" ] && [ -z "${WAKELINE_KEYSTORE:-}" ]; then
-    keytool -genkeypair -keystore "$ks" -storepass android -keypass android \
-        -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-        -dname "CN=Wakeline debug" >/dev/null
+if [ -n "${WAKELINE_KEYSTORE:-}" ]; then
+    ks=$WAKELINE_KEYSTORE alias=$WAKELINE_KEY_ALIAS
+    export SIGN_PASS=$WAKELINE_KEYSTORE_PASS
+else
+    ks=$work/debug.keystore alias=androiddebugkey
+    export SIGN_PASS=android
+    if [ ! -f "$ks" ]; then
+        keytool -genkeypair -keystore "$ks" -storepass:env SIGN_PASS -keypass:env SIGN_PASS \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Wakeline debug" >/dev/null
+    fi
 fi
 
 if [ -n "$bundle" ]; then
@@ -129,7 +151,7 @@ if [ -n "$bundle" ]; then
     "${bundletool[@]}" build-bundle --modules="$work/base.zip" --output="$out" --overwrite
     # Google Play takes a bundle signed with the upload key; it signs the
     # APKs it makes from it with the app signing key.
-    jarsigner -keystore "$ks" -storepass "$pass" "$out" "$alias" >/dev/null
+    jarsigner -keystore "$ks" -storepass:env SIGN_PASS "$out" "$alias" >/dev/null
     if [ -z "${WAKELINE_KEYSTORE:-}" ]; then
         echo "note: signed with the debug key; Google Play wants the upload key (WAKELINE_KEYSTORE)" >&2
     fi
@@ -141,5 +163,8 @@ fi
 (cd "$work/apk" && zip -qr ../unsigned.apk lib assets)
 "$tools/zipalign" -f -P 16 4 "$work/unsigned.apk" "$work/aligned.apk"
 out=dist/wakeline-$version-android.apk
-"$tools/apksigner" sign --ks "$ks" --ks-pass "pass:$pass" --ks-key-alias "$alias" --out "$out" "$work/aligned.apk"
+"$tools/apksigner" sign --ks "$ks" --ks-pass env:SIGN_PASS --ks-key-alias "$alias" --out "$out" "$work/aligned.apk"
+if [ -z "${WAKELINE_KEYSTORE:-}" ]; then
+    echo "note: signed with the throwaway debug key ($ks): for testing only" >&2
+fi
 ls -l "$out"

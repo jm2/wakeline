@@ -1,0 +1,23 @@
+# Keep the SHA-pinned GitHub Actions and the Cargo dependencies current, as
+# the sibling projects do; each update is a pull request that goes through CI
+# like any other change.
+#
+# `cooldown` holds a version-update pull request until a week after the
+# release, so a bad, yanked or compromised release has time to be found and
+# pulled first. Checked daily, so an update is proposed as soon as its
+# cooldown ends.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 7
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7

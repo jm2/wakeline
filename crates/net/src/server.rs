@@ -13,9 +13,9 @@
 //! Ticks follow the [`GameClock`], which stands still while the host has
 //! paused the game ([`ServerHandle::set_paused`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,21 +38,114 @@ pub enum Downlink {
     Fast(ServerMsg),
 }
 
+// ---------- limits (ADR 0013) ----------
+
+/// Messages waiting to go to one client. A client that falls this far
+/// behind is reading slower than the game goes, or not at all: its
+/// connection is closed rather than its backlog kept.
+const DOWNLINK_MOST: usize = 4096;
+/// Messages from the network waiting for the game's thread. Past this,
+/// input datagrams are dropped (their stream copies still come) and the
+/// streams wait.
+const INBOUND_MOST: usize = 8192;
+/// What one connection may send the game: a bucket of this many messages
+/// that refills at this many a second. Each input comes twice (datagram
+/// and stream), so this is some 60 inputs a second, past what fingers or
+/// bots press.
+const SEND_BURST: u32 = 120;
+const SEND_RATE: u32 = 120;
+/// The soonest one connection gets another keyframe.
+const KEYFRAME_EVERY: Duration = Duration::from_millis(250);
+/// Connections at once, all told and from one address (joined or not:
+/// the game takes 64 players).
+const CONNS_MOST: usize = 128;
+const CONNS_PER_ADDR: usize = 8;
+/// From a connection opening to its hello.
+const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// Input numbers above this are refused: a client counts up from 0 and
+/// never gets near, and the top ones are the host's own.
+const SEQ_MOST: u32 = 1 << 31;
+/// Past this many ticks of the game's clock, it starts again from 0 at the
+/// next chance (between matches), long before the tick count would wrap.
+const REBASE_TICKS: u128 = 1 << 31;
+
 pub(crate) enum Outbox {
     Local(mpsc::Sender<LinkEvent>),
-    Remote(tokio::sync::mpsc::UnboundedSender<Downlink>),
+    Remote {
+        tx: tokio::sync::mpsc::Sender<Downlink>,
+        conn: quinn::Connection,
+        /// A keyframe for this client is queued and not yet sent.
+        keyframe: Arc<AtomicBool>,
+    },
 }
 
 impl Outbox {
     fn send(&self, d: Downlink) {
         // A closed outbox just means the client has gone; the loop hears
         // about that separately.
-        let _ = match self {
-            Outbox::Local(tx) => match d {
-                Downlink::Msg(m) | Downlink::Fast(m) => tx.send(LinkEvent::Msg(m)).map_err(|_| ()),
+        match self {
+            Outbox::Local(tx) => {
+                let (Downlink::Msg(m) | Downlink::Fast(m)) = d;
+                let _ = tx.send(LinkEvent::Msg(m));
+            }
+            Outbox::Remote { tx, conn, keyframe } => {
+                if matches!(d, Downlink::Msg(ServerMsg::Sync(_))) {
+                    keyframe.store(true, Ordering::Relaxed);
+                }
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(d) {
+                    // Hears about it as a dropped connection.
+                    conn.close(CLOSE_BEHIND, b"too far behind");
+                }
+            }
+        }
+    }
+
+    /// A keyframe is on its way already.
+    fn keyframe_queued(&self) -> bool {
+        match self {
+            Outbox::Local(_) => false,
+            Outbox::Remote { keyframe, .. } => keyframe.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// QUIC close codes.
+const CLOSE_BEHIND: quinn::VarInt = quinn::VarInt::from_u32(2);
+
+/// The way into the game's thread, counting what waits there.
+#[derive(Clone)]
+pub(crate) struct ToGame {
+    tx: mpsc::Sender<Inbound>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl ToGame {
+    fn new() -> (ToGame, mpsc::Receiver<Inbound>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        (
+            ToGame {
+                tx,
+                waiting: waiting.clone(),
             },
-            Outbox::Remote(tx) => tx.send(d).map_err(|_| ()),
-        };
+            rx,
+            waiting,
+        )
+    }
+
+    /// False once the game has ended.
+    fn send(&self, m: Inbound) -> bool {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let ok = self.tx.send(m).is_ok();
+        if !ok {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// The game's thread has this much to get through.
+    fn behind(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) >= INBOUND_MOST
     }
 }
 
@@ -62,6 +155,8 @@ pub(crate) enum Inbound {
         major: u16,
         name: String,
         resume: Option<SeatToken>,
+        /// Where a remote player connects from; None in the host's process.
+        ip: Option<IpAddr>,
         out: Outbox,
     },
     Msg {
@@ -103,6 +198,11 @@ impl GameClock {
         let real = self.epoch.elapsed().as_micros() as u64;
         let (lost, since) = *self.state();
         since.unwrap_or(real) - lost
+    }
+
+    /// Set the clock back by `us` (no more than it reads).
+    fn rebase(&self, us: u64) {
+        self.state().0 += us;
     }
 
     /// Stop or restart the clock; false if it already was.
@@ -183,7 +283,7 @@ impl Default for ServerConfig {
 }
 
 pub struct ServerHandle {
-    inbound: mpsc::Sender<Inbound>,
+    inbound: ToGame,
     ids: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     net_stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -196,7 +296,7 @@ pub struct ServerHandle {
 
 /// Start a server: the game loop, and the QUIC listener if `bind` is set.
 pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx, waiting) = ToGame::new();
     let ids = Arc::new(AtomicU64::new(1));
     let stop = Arc::new(AtomicBool::new(false));
     let clock = Arc::new(GameClock::new());
@@ -237,7 +337,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
     let (s, gclock) = (stop.clone(), clock.clone());
     let game = std::thread::Builder::new()
         .name("wakeline-game".into())
-        .spawn(move || Game::new(cfg, gclock, advert).run(rx, s))
+        .spawn(move || Game::new(cfg, gclock, advert).run(rx, &waiting, s))
         .map_err(|e| e.to_string())?;
     Ok(ServerHandle {
         inbound: tx,
@@ -257,11 +357,12 @@ impl ServerHandle {
     pub fn join_local(&self, name: &str) -> LocalLink {
         let conn = self.ids.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        let _ = self.inbound.send(Inbound::Join {
+        self.inbound.send(Inbound::Join {
             conn,
             major: proto::PROTOCOL_MAJOR,
             name: name.to_string(),
             resume: None,
+            ip: None,
             out: Outbox::Local(tx.clone()),
         });
         LocalLink {
@@ -277,7 +378,7 @@ impl ServerHandle {
     /// a phone has it in the background: the game's clock stands still, so
     /// no ticks pass and every countdown waits, and inputs are refused.
     pub fn set_paused(&self, paused: bool) {
-        let _ = self.inbound.send(Inbound::Pause(paused));
+        self.inbound.send(Inbound::Pause(paused));
     }
 
     /// Where others on the LAN can join this game, best first: the
@@ -317,7 +418,7 @@ impl Drop for ServerHandle {
 /// A player in the hosting process: no network, same messages.
 pub struct LocalLink {
     conn: u64,
-    inbound: mpsc::Sender<Inbound>,
+    inbound: ToGame,
     rx: mpsc::Receiver<LinkEvent>,
     own: mpsc::Sender<LinkEvent>,
     clock: Arc<GameClock>,
@@ -334,14 +435,10 @@ impl Link for LocalLink {
             });
             return;
         }
-        if self
-            .inbound
-            .send(Inbound::Msg {
-                conn: self.conn,
-                msg,
-            })
-            .is_err()
-        {
+        if !self.inbound.send(Inbound::Msg {
+            conn: self.conn,
+            msg,
+        }) {
             let _ = self
                 .own
                 .send(LinkEvent::Closed("the game has ended".into()));
@@ -354,7 +451,7 @@ impl Link for LocalLink {
 
 impl Drop for LocalLink {
     fn drop(&mut self) {
-        let _ = self.inbound.send(Inbound::Gone { conn: self.conn });
+        self.inbound.send(Inbound::Gone { conn: self.conn });
     }
 }
 
@@ -365,8 +462,11 @@ struct Conn {
     out: Outbox,
     /// The rider this connection plays in the current match.
     rider: Option<u16>,
-    /// Shows that a later connection is the same player (ADR 0011).
+    /// Shows that a later connection is the same player (ADR 0012).
     token: SeatToken,
+    ip: Option<IpAddr>,
+    /// When this connection was last sent a keyframe it asked for.
+    keyframe_at: Option<Instant>,
 }
 
 struct Rider {
@@ -377,6 +477,8 @@ struct Rider {
     token: Option<SeatToken>,
     /// When the player's connection dropped, while they're away.
     away_since: Option<Instant>,
+    /// Where the player last connected from.
+    ip: Option<IpAddr>,
     /// A bot seat's bot, or a bot riding for a player who's away.
     bot: Option<ai::Bot>,
     /// Input numbers already counted (copies come by datagram and stream).
@@ -394,21 +496,15 @@ impl Rider {
     }
 }
 
-/// A fresh random seat token, from the same source as the TLS keys.
-fn new_token() -> SeatToken {
+/// A fresh random seat token, from the same source as the TLS keys; None
+/// if there's no randomness to be had (never expected).
+fn new_token() -> Option<SeatToken> {
     let mut t = [0u8; 16];
-    if rustls::crypto::aws_lc_rs::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(&mut t)
-        .is_err()
-    {
-        // Never expected; a token from the clock still tells players apart.
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        t = n.to_le_bytes();
-    }
-    t
+        .ok()?;
+    Some(t)
 }
 
 /// Tokens a game remembers, so a player can come back to it.
@@ -470,7 +566,7 @@ impl Game {
         (u64::from(ms) * u64::from(self.hz()) / 1000) as Tick
     }
 
-    fn run(mut self, rx: mpsc::Receiver<Inbound>, stop: Arc<AtomicBool>) {
+    fn run(mut self, rx: mpsc::Receiver<Inbound>, waiting: &AtomicUsize, stop: Arc<AtomicBool>) {
         let hz = u64::from(self.hz().max(1));
         while !stop.load(Ordering::Relaxed) {
             // Sleep until the next tick boundary, or a message. While
@@ -488,8 +584,10 @@ impl Game {
                     // match was when this thread last ran: a starved host
                     // would otherwise move them into the sender's past.
                     self.advance();
+                    waiting.fetch_sub(1, Ordering::Relaxed);
                     self.handle(m);
                     while let Ok(m) = rx.try_recv() {
+                        waiting.fetch_sub(1, Ordering::Relaxed);
                         self.handle(m);
                     }
                 }
@@ -508,12 +606,13 @@ impl Game {
                 major,
                 name,
                 resume,
+                ip,
                 out,
-            } => self.join(conn, major, name, resume, out),
+            } => self.join(conn, major, name, resume, ip, out),
             Inbound::Gone { conn } => self.leave(conn, false),
             Inbound::Msg { conn, msg } => match msg {
                 ClientMsg::Input(s) => self.input(conn, s),
-                ClientMsg::WantKeyframe => self.send_sync(conn),
+                ClientMsg::WantKeyframe => self.want_keyframe(conn),
                 ClientMsg::Leave => self.leave(conn, true),
                 ClientMsg::Hello { .. } | ClientMsg::Ping { .. } => {}
             },
@@ -526,12 +625,23 @@ impl Game {
         }
     }
 
+    /// A token this game gave out: one it remembers, or one a player or a
+    /// rider in this match holds (so no number of strangers coming and
+    /// going can make it forget those).
+    fn knows(&self, t: SeatToken) -> bool {
+        self.known.contains(&t)
+            || self.conns.values().any(|c| c.token == t)
+            || matches!(&self.stage, Stage::Match { riders, .. }
+                if riders.iter().any(|r| r.token == Some(t)))
+    }
+
     fn join(
         &mut self,
         conn: u64,
         major: u16,
         name: String,
         resume: Option<SeatToken>,
+        ip: Option<IpAddr>,
         out: Outbox,
     ) {
         if major != proto::PROTOCOL_MAJOR {
@@ -545,7 +655,7 @@ impl Game {
         }
         // A token this game never gave out belongs to another game (one
         // that has ended, on the same address): it gets no place here.
-        if resume.is_some_and(|t| !self.known.contains(&t)) {
+        if resume.is_some_and(|t| !self.knows(t)) {
             out.send(Downlink::Msg(ServerMsg::Refused {
                 reason: "That game has ended.".into(),
             }));
@@ -570,21 +680,31 @@ impl Game {
                 reason: "You joined this game again from elsewhere.".into(),
             }));
         }
-        let name = clean_name(&name, self.conns.values().map(|c| c.name.as_str()));
-        let token = resume.unwrap_or_else(|| {
-            let t = new_token();
-            self.known.push_back(t);
+        // As asked for, and as no one else here has it.
+        let asked = clean_name(&name, std::iter::empty());
+        let mut name = clean_name(&name, self.conns.values().map(|c| c.name.as_str()));
+        let Some(token) = resume.or_else(new_token) else {
+            out.send(Downlink::Msg(ServerMsg::Refused {
+                reason: "The host can't make a seat for you.".into(),
+            }));
+            return;
+        };
+        if resume.is_none() {
+            self.known.push_back(token);
             if self.known.len() > KNOWN_TOKENS {
                 self.known.pop_front();
             }
-            t
-        });
+        }
         out.send(Downlink::Msg(ServerMsg::Welcome {
             host: self.cfg.name.clone(),
             tick_hz: self.hz(),
             token,
         }));
-        let rider = self.take_back(conn, resume, &name, token);
+        let rider = self.take_back(conn, resume, &asked, ip, token);
+        if rider.is_some() && resume.is_none() {
+            // Back by name: under it, even if someone else took it meanwhile.
+            name = asked;
+        }
         self.conns.insert(
             conn,
             Conn {
@@ -592,6 +712,8 @@ impl Game {
                 out,
                 rider,
                 token,
+                ip,
+                keyframe_at: None,
             },
         );
         if matches!(self.stage, Stage::Match { .. }) {
@@ -602,12 +724,14 @@ impl Game {
     }
 
     /// A rider in this match kept for a player who's back: found by their
-    /// token, or else (an app that restarted) by name, if it's away.
+    /// token, or else (an app that restarted) by name, if it's away and
+    /// they're back at the address they left from.
     fn take_back(
         &mut self,
         conn: u64,
         resume: Option<SeatToken>,
         name: &str,
+        ip: Option<IpAddr>,
         token: SeatToken,
     ) -> Option<u16> {
         let Stage::Match { riders, .. } = &mut self.stage else {
@@ -615,11 +739,12 @@ impl Game {
         };
         let p = riders.iter().position(|r| match resume {
             Some(t) => r.token == Some(t),
-            None => r.token.is_some() && r.conn.is_none() && r.name == name,
+            None => r.token.is_some() && r.conn.is_none() && r.name == name && r.ip == ip,
         })?;
         let r = &mut riders[p];
         r.conn = Some(conn);
         r.token = Some(token);
+        r.ip = ip;
         r.away_since = None;
         if r.bot.take().is_some() {
             // Carry on numbering past the bot's inputs.
@@ -718,7 +843,7 @@ impl Game {
         let Some(rider) = self.conns.get(&conn).and_then(|c| c.rider) else {
             return;
         };
-        if s.seq == u32::MAX {
+        if s.seq >= SEQ_MOST {
             return;
         }
         // While paused, only inputs that were on their way when the pause
@@ -771,6 +896,8 @@ impl Game {
             Stage::Lobby { starts_at } => {
                 if starts_at.is_some_and(|t| now >= t) {
                     self.start_match();
+                } else if starts_at.is_none() {
+                    self.rebase_if_due();
                 }
             }
             Stage::Match { .. } => self.run_match(now),
@@ -802,7 +929,7 @@ impl Game {
                         seq: r.next_seq,
                         input,
                     };
-                    r.next_seq += 1;
+                    r.next_seq = r.next_seq.wrapping_add(1);
                     if timeline.insert(s).is_ok() {
                         made.push(s);
                     }
@@ -851,7 +978,18 @@ impl Game {
         }
     }
 
+    /// Between matches, start the game's clock again from 0 once it has
+    /// run for weeks, so its tick count never wraps. Clients see the
+    /// next keyframe far from where their clocks are and set them again.
+    fn rebase_if_due(&mut self) {
+        let ticks = u128::from(self.now_us()) * u128::from(self.hz()) / 1_000_000;
+        if ticks >= REBASE_TICKS {
+            self.clock.rebase(self.now_us());
+        }
+    }
+
     fn start_match(&mut self) {
+        self.rebase_if_due();
         self.matches += 1;
         let max = usize::from(self.cfg.max_riders.max(1));
         let mut riders: Vec<Rider> = Vec::new();
@@ -864,6 +1002,7 @@ impl Game {
                     conn: Some(id),
                     token: Some(c.token),
                     away_since: None,
+                    ip: c.ip,
                     bot: None,
                     seen: BTreeSet::new(),
                     next_seq: 0,
@@ -881,6 +1020,7 @@ impl Game {
                 conn: None,
                 token: None,
                 away_since: None,
+                ip: None,
                 bot: Some(ai::Bot::new(
                     p,
                     level,
@@ -908,6 +1048,19 @@ impl Game {
             self.send_sync(id);
         }
         self.broadcast_lobby();
+    }
+
+    /// A client lost track and asks for the match again: once the last
+    /// keyframe it was sent is out, and not too often.
+    fn want_keyframe(&mut self, conn: u64) {
+        let Some(c) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        if c.out.keyframe_queued() || c.keyframe_at.is_some_and(|t| t.elapsed() < KEYFRAME_EVERY) {
+            return;
+        }
+        c.keyframe_at = Some(Instant::now());
+        self.send_sync(conn);
     }
 
     /// The match so far, to one connection (newcomers, the desynced).
@@ -999,13 +1152,7 @@ impl Game {
 
 /// A name nobody else here has, of sensible length.
 fn clean_name<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
-    let base: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(20)
-        .collect::<String>()
-        .trim()
-        .to_string();
+    let base = proto::clean_text(name, proto::NAME_MOST);
     let base = if base.is_empty() {
         "Rider".to_string()
     } else {
@@ -1053,10 +1200,88 @@ impl BotNames {
 
 // ---------- QUIC ----------
 
+/// Connections open now, all told and by address.
+#[derive(Default)]
+struct Open {
+    all: usize,
+    by_ip: HashMap<IpAddr, usize>,
+}
+
+/// One connection's place in [`Open`], given back when it closes.
+struct Place {
+    open: Arc<Mutex<Open>>,
+    ip: IpAddr,
+}
+
+impl Place {
+    fn take(open: &Arc<Mutex<Open>>, ip: IpAddr) -> Option<Place> {
+        let mut o = open.lock().unwrap_or_else(|e| e.into_inner());
+        let here = o.by_ip.get(&ip).copied().unwrap_or(0);
+        if o.all >= CONNS_MOST || here >= CONNS_PER_ADDR {
+            return None;
+        }
+        o.all += 1;
+        o.by_ip.insert(ip, here + 1);
+        Some(Place {
+            open: open.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut o = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        o.all -= 1;
+        if let Some(n) = o.by_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                o.by_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// What one connection may send the game: a bucket of messages that
+/// refills over time. Kept as the time the bucket would next be full
+/// (the generic cell rate algorithm), so it needs no fractions.
+struct Bucket {
+    full_at: Instant,
+}
+
+impl Bucket {
+    /// How long one message takes to come back.
+    const EACH: Duration = Duration::from_micros(1_000_000 / SEND_RATE as u64);
+    /// How far ahead of now the bucket may run: all but one message.
+    const SLACK: Duration =
+        Duration::from_micros((SEND_BURST as u64 - 1) * 1_000_000 / SEND_RATE as u64);
+
+    fn new() -> Bucket {
+        Bucket {
+            full_at: Instant::now(),
+        }
+    }
+
+    /// Take one message's worth, or say how long until there is one.
+    fn take(&mut self) -> Result<(), Duration> {
+        self.take_at(Instant::now())
+    }
+
+    fn take_at(&mut self, now: Instant) -> Result<(), Duration> {
+        let full_at = self.full_at.max(now);
+        let owed = full_at.duration_since(now);
+        if owed > Self::SLACK {
+            return Err(owed - Self::SLACK);
+        }
+        self.full_at = full_at + Self::EACH;
+        Ok(())
+    }
+}
+
 fn run_network(
     bind: SocketAddr,
     qcfg: quinn::ServerConfig,
-    inbound: mpsc::Sender<Inbound>,
+    inbound: ToGame,
     ids: Arc<AtomicU64>,
     clock: Arc<GameClock>,
     stop: tokio::sync::oneshot::Receiver<()>,
@@ -1082,17 +1307,31 @@ fn run_network(
             }
         };
         let _ = ready.send(endpoint.local_addr().map_err(|e| e.to_string()));
+        let open = Arc::new(Mutex::new(Open::default()));
         let mut stop = stop;
         loop {
             tokio::select! {
                 _ = &mut stop => break,
                 inc = endpoint.accept() => {
                     let Some(inc) = inc else { break };
+                    // Make the sender show it's at the address it says
+                    // (one more round trip), before anything is kept for
+                    // it.
+                    if !inc.remote_address_validated() {
+                        let _ = inc.retry();
+                        continue;
+                    }
+                    let ip = inc.remote_address().ip().to_canonical();
+                    let Some(place) = Place::take(&open, ip) else {
+                        inc.refuse();
+                        continue;
+                    };
                     let id = ids.fetch_add(1, Ordering::Relaxed);
                     let (tx, clock) = (inbound.clone(), clock.clone());
                     tokio::spawn(async move {
-                        let _ = serve(inc, id, tx.clone(), clock).await;
-                        let _ = tx.send(Inbound::Gone { conn: id });
+                        let _ = serve(inc, id, ip, &tx, clock).await;
+                        tx.send(Inbound::Gone { conn: id });
+                        drop(place);
                     });
                 }
             }
@@ -1105,16 +1344,17 @@ fn run_network(
 async fn serve(
     inc: quinn::Incoming,
     id: u64,
-    inbound: mpsc::Sender<Inbound>,
+    ip: IpAddr,
+    inbound: &ToGame,
     clock: Arc<GameClock>,
 ) -> Result<(), String> {
     let conn = inc.await.map_err(|e| e.to_string())?;
-    let (mut ctl_send, mut ctl_recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
-    let mut de = proto::Deframer::default();
-    let hello = tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::link::read_msg::<ClientMsg>(&mut ctl_recv, &mut de),
-    )
+    let mut de = proto::Deframer::with_limit(proto::MAX_CLIENT_FRAME);
+    let (mut ctl_send, mut ctl_recv, hello) = tokio::time::timeout(HELLO_WITHIN, async {
+        let (send, mut recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
+        let hello = crate::link::read_msg::<ClientMsg>(&mut recv, &mut de).await?;
+        Ok::<_, String>((send, recv, hello))
+    })
     .await
     .map_err(|_| "no hello".to_string())??;
     let ClientMsg::Hello {
@@ -1126,16 +1366,22 @@ async fn serve(
     else {
         return Err("expected hello".into());
     };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inbound
-        .send(Inbound::Join {
-            conn: id,
-            major,
-            name,
-            resume,
-            out: Outbox::Remote(tx),
-        })
-        .map_err(|_| "server gone".to_string())?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(DOWNLINK_MOST);
+    let keyframe = Arc::new(AtomicBool::new(false));
+    if !inbound.send(Inbound::Join {
+        conn: id,
+        major,
+        name,
+        resume,
+        ip: Some(ip),
+        out: Outbox::Remote {
+            tx,
+            conn: conn.clone(),
+            keyframe: keyframe.clone(),
+        },
+    }) {
+        return Err("server gone".into());
+    }
 
     // The first reply (welcome or refusal) goes back on the control stream;
     // everything after it on a stream of its own, inputs also as datagrams.
@@ -1173,6 +1419,9 @@ async fn serve(
                     .write_all(&proto::frame(&m))
                     .await
                     .map_err(|e| e.to_string())?;
+                if matches!(m, ServerMsg::Sync(_)) {
+                    keyframe.store(false, Ordering::Relaxed);
+                }
             }
             // The game let this connection go (a refusal, or the end): see
             // the last of it read before the connection closes.
@@ -1181,14 +1430,21 @@ async fn serve(
             Ok::<(), String>(())
         }
     };
-    let reader = {
-        let inbound = inbound.clone();
-        async move {
-            loop {
-                let msg = crate::link::read_msg::<ClientMsg>(&mut ctl_recv, &mut de).await?;
-                if inbound.send(Inbound::Msg { conn: id, msg }).is_err() {
-                    return Err::<(), String>("server gone".into());
-                }
+    let bucket = Mutex::new(Bucket::new());
+    let take = || bucket.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let reader = async move {
+        loop {
+            let msg = crate::link::read_msg::<ClientMsg>(&mut ctl_recv, &mut de).await?;
+            // Over its share, or the game is behind: this stream waits
+            // (and so, in time, does its sender).
+            while let Err(wait) = take() {
+                tokio::time::sleep(wait).await;
+            }
+            while inbound.behind() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if !inbound.send(Inbound::Msg { conn: id, msg }) {
+                return Err::<(), String>("server gone".into());
             }
         }
     };
@@ -1204,8 +1460,10 @@ async fn serve(
                         let pong = ServerMsg::Pong { sent_us, host_us };
                         let _ = conn.send_datagram(proto::encode(&pong).into());
                     }
-                    Ok(msg @ ClientMsg::Input(_)) => {
-                        if inbound.send(Inbound::Msg { conn: id, msg }).is_err() {
+                    // Over its share, or the game is behind: dropped (the
+                    // stream's copy will come).
+                    Ok(msg @ ClientMsg::Input(_)) if take().is_ok() && !inbound.behind() => {
+                        if !inbound.send(Inbound::Msg { conn: id, msg }) {
                             return Err::<(), String>("server gone".into());
                         }
                     }
@@ -1225,11 +1483,161 @@ async fn serve(
 mod tests {
     use super::*;
 
+    fn game(humans: u16) -> Game {
+        let cfg = ServerConfig {
+            humans,
+            bots: Vec::new(),
+            ..ServerConfig::default()
+        };
+        Game::new(cfg, Arc::new(GameClock::new()), None)
+    }
+
+    /// A player in the host's own process, at `ip`; its messages.
+    fn join(
+        g: &mut Game,
+        conn: u64,
+        name: &str,
+        ip: Option<IpAddr>,
+        resume: Option<SeatToken>,
+    ) -> mpsc::Receiver<LinkEvent> {
+        let (tx, rx) = mpsc::channel();
+        g.join(
+            conn,
+            proto::PROTOCOL_MAJOR,
+            name.into(),
+            resume,
+            ip,
+            Outbox::Local(tx),
+        );
+        rx
+    }
+
+    fn syncs(rx: &mpsc::Receiver<LinkEvent>) -> usize {
+        rx.try_iter()
+            .filter(|e| matches!(e, LinkEvent::Msg(ServerMsg::Sync(_))))
+            .count()
+    }
+
+    fn rider(g: &Game, conn: u64) -> Option<u16> {
+        g.conns.get(&conn).and_then(|c| c.rider)
+    }
+
+    #[test]
+    fn keyframes_asked_for_come_no_faster_than_every_quarter_second() {
+        let mut g = game(1);
+        let rx = join(&mut g, 1, "Ada", None, None);
+        g.start_match();
+        syncs(&rx);
+        for _ in 0..1000 {
+            g.want_keyframe(1);
+        }
+        assert_eq!(syncs(&rx), 1);
+        std::thread::sleep(KEYFRAME_EVERY);
+        g.want_keyframe(1);
+        assert_eq!(syncs(&rx), 1);
+    }
+
+    #[test]
+    fn an_away_rider_is_rejoined_by_name_only_from_where_it_left() {
+        let home: IpAddr = "192.168.1.20".parse().unwrap();
+        let other: IpAddr = "192.168.1.66".parse().unwrap();
+        let mut g = game(1);
+        let _ada = join(&mut g, 1, "Ada", Some(home), None);
+        g.start_match();
+        assert_eq!(rider(&g, 1), Some(0));
+        g.leave(1, false);
+        let _eve = join(&mut g, 2, "Ada", Some(other), None);
+        assert_eq!(rider(&g, 2), None, "a stranger took the rider by name");
+        let _ada = join(&mut g, 3, "Ada", Some(home), None);
+        assert_eq!(rider(&g, 3), Some(0));
+    }
+
+    #[test]
+    fn strangers_coming_and_going_dont_make_the_game_forget_a_seat() {
+        let mut g = game(1);
+        let rx = join(&mut g, 1, "Ada", None, None);
+        let token = rx
+            .try_iter()
+            .find_map(|e| match e {
+                LinkEvent::Msg(ServerMsg::Welcome { token, .. }) => Some(token),
+                _ => None,
+            })
+            .unwrap();
+        g.start_match();
+        g.leave(1, false);
+        for i in 0..KNOWN_TOKENS as u64 + 10 {
+            let _ = join(&mut g, 100 + i, "Eve", None, None);
+            g.leave(100 + i, true);
+        }
+        assert!(!g.known.contains(&token));
+        let _ada = join(&mut g, 2, "Ada", None, Some(token));
+        assert_eq!(rider(&g, 2), Some(0));
+    }
+
+    #[test]
+    fn inputs_numbered_near_the_top_are_refused() {
+        let mut g = game(1);
+        let _ada = join(&mut g, 1, "Ada", None, None);
+        g.start_match();
+        let s = Stamped {
+            tick: 0,
+            player: 0,
+            seq: u32::MAX - 1,
+            input: Input::Brake(true),
+        };
+        g.input(1, s);
+        let Stage::Match { riders, .. } = &g.stage else {
+            panic!("no match");
+        };
+        assert!(riders[0].seen.is_empty());
+        assert_eq!(riders[0].next_number(), 0);
+    }
+
+    #[test]
+    fn the_game_clock_starts_again_from_nothing() {
+        let c = GameClock::new();
+        std::thread::sleep(Duration::from_millis(5));
+        let now = c.now_us();
+        c.rebase(now);
+        assert!(c.now_us() < now);
+    }
+
     #[test]
     fn names_are_made_unique() {
         let taken = ["Ada", "Ada 2"];
         assert_eq!(clean_name("Ada", taken.iter().copied()), "Ada 3");
         assert_eq!(clean_name("  ", taken.iter().copied()), "Rider");
         assert_eq!(clean_name("Bo", taken.iter().copied()), "Bo");
+        // Nothing hidden that would make one name pass for another.
+        assert_eq!(clean_name("Ad\u{200B}a", taken.iter().copied()), "Ada 3");
+        assert_eq!(
+            clean_name("\u{202E}\u{2066}", taken.iter().copied()),
+            "Rider"
+        );
+    }
+
+    #[test]
+    fn a_connection_sends_a_burst_then_its_rate() {
+        let t0 = Instant::now();
+        let mut b = Bucket { full_at: t0 };
+        for _ in 0..SEND_BURST {
+            assert_eq!(b.take_at(t0), Ok(()));
+        }
+        let wait = b.take_at(t0).expect_err("the burst is spent");
+        assert!(wait > Duration::ZERO && wait <= Bucket::EACH);
+        // A second on, a second's worth has come back, and no more.
+        let t1 = t0 + Duration::from_secs(1);
+        let mut sent = 0;
+        while b.take_at(t1).is_ok() {
+            sent += 1;
+        }
+        assert!((SEND_RATE - 1..=SEND_RATE).contains(&sent), "{sent}");
+        // An idle connection fills back up only to the burst.
+        let t2 = t1 + Duration::from_secs(60);
+        let mut sent = 0;
+        while b.take_at(t2).is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, SEND_BURST);
     }
 }

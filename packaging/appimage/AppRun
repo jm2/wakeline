@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The Wakeline AppImage's entry point. It bundles no libraries: the game needs
+# only what every Linux desktop has (scripts/build-appimage.sh checks), so it
+# runs the binaries as they are, with nothing added to the environment.
+#   Wakeline.AppImage [OPTIONS]            the game
+#   Wakeline.AppImage --server [OPTIONS]   the headless server
+# A link to the AppImage named wakeline-server* also runs the server.
+HERE=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+case ${ARGV0##*/} in
+wakeline-server*) exec "$HERE/usr/bin/wakeline-server" "$@" ;;
+esac
+if [ "${1:-}" = --server ]; then
+    shift
+    exec "$HERE/usr/bin/wakeline-server" "$@"
+fi
+exec "$HERE/usr/bin/wakeline" "$@"

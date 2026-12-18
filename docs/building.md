@@ -31,7 +31,114 @@ Settings are saved to `~/.config/wakeline/settings.txt` on Linux,
 on macOS, and the app's private storage on Android. `WAKELINE_CONFIG`
 names a different folder.
 
-## Release archives
+## Releases
+
+A release is built by `.github/workflows/release.yml`. A maintainer runs
+it by hand on an annotated tag, as the sibling projects do (transom,
+balun):
+
+```sh
+gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+```
+
+Run it with no tag for a dry run of a branch, which publishes nothing.
+
+Before tagging:
+- give `[workspace.package]` in `Cargo.toml` the new version, and run
+  `cargo update --workspace` so `Cargo.lock` agrees;
+- set `pkgver` in `packaging/arch/PKGBUILD` (a prerelease has its own
+  spelling: `scripts/release_check.py` says what it should be; the RPM's
+  version is worked out from the tag, with `--rpm-version`);
+- add a `<release>` to `packaging/linux/io.github.jm2.Wakeline.metainfo.xml`;
+- move `CHANGELOG.md`'s Unreleased notes under `## [X.Y.Z]`, with its
+  compare link at the end.
+
+`scripts/release_check.py --tag vX.Y.Z` checks all of these at once.
+
+The workflow:
+1. Refuses a run that isn't on the tag, a lightweight tag, or a tag whose
+   commit isn't on main.
+2. Checks the versions.
+3. Writes the licence notices once (cargo-about 0.9.3) and builds every
+   package from the tagged commit with `--locked` and no cache. Every
+   action is pinned by commit, and every build container by digest.
+4. Checksums exactly the assets below into `SHA256SUMS.txt`.
+5. Attests their build provenance and verifies it as a player would.
+6. Creates a draft release, with the tag's `CHANGELOG.md` section as its
+   notes. Nothing is public until the draft is published by hand.
+
+| Asset | What it is | Built on |
+|---|---|---|
+| `wakeline-amd64.deb`, `wakeline-arm64.deb` | Debian and Ubuntu package | Ubuntu 22.04 |
+| `wakeline-x86_64.rpm`, `wakeline-aarch64.rpm` | Fedora package (cargo-generate-rpm) | Fedora 45 |
+| `wakeline-x86_64.pkg.tar.zst` | Arch package (`packaging/arch/PKGBUILD`) | Arch |
+| `wakeline-linux-x86_64.flatpak`, `wakeline-linux-aarch64.flatpak` | Flatpak bundle (`packaging/flatpak/`) | Freedesktop 26.08 |
+| `wakeline-linux-x86_64.AppImage`, `wakeline-linux-aarch64.AppImage` | AppImage (`scripts/build-appimage.sh`) | Ubuntu 22.04 |
+| `wakeline-macos-universal.dmg` | the app for Apple silicon and Intel | macOS 15 |
+| `wakeline-windows-x86_64.zip`, `wakeline-windows-aarch64.zip` | portable folder | Windows (MSVC) |
+| `wakeline-windows-x86_64-setup.exe`, `wakeline-windows-aarch64-setup.exe` | installer (Inno Setup) | Windows (MSVC) |
+| `wakeline-android.apk` | arm64 and x86_64 in one | Ubuntu 24.04 |
+
+Each package installs both `wakeline` and `wakeline-server`, with LICENSE
+and THIRD-PARTY-LICENSES.txt.
+- The Linux packages install the desktop file, the AppStream metainfo
+  and the icons under the app ID `io.github.jm2.Wakeline`.
+- The AppImage runs the game. Run `--server` (or symlink it as
+  `wakeline-server`) for the server.
+- The deb and AppImage are built on Ubuntu 22.04 (glibc 2.35), so they
+  run there, on Debian 12 and on anything newer.
+- GitHub's own source archives of the tag are the release's source.
+
+To check a download, see [SECURITY.md](../SECURITY.md).
+
+Only some of this has run so far:
+- `scripts/release_check.py`, its tests and the workflow rules
+  (`scripts/test_workflows.py`) pass;
+- the workflows pass actionlint (with shellcheck) and zizmor;
+- the AppImage builds in an Ubuntu 22.04 container, with both binaries,
+  the desktop file, the metainfo and the notices, needing glibc 2.35;
+- cargo-generate-rpm 0.21.0 packages the binaries, with a prerelease's
+  version spelled as RPM sorts it (`0.1.0~alpha.1`, before `0.1.0`), though
+  not yet on Fedora itself;
+- the Android APK builds.
+
+The Flatpak, Arch, deb, macOS and Windows jobs first run with the
+workflow.
+
+### Android signing
+
+Android installs an update only if it's signed with the installed app's
+key, so every release needs the same one. Losing it means every player
+must uninstall Wakeline to get the next release. Make it once, and keep it
+and its password somewhere safe outside GitHub too:
+
+```sh
+keytool -genkeypair -keystore wakeline-android.p12 -storetype PKCS12 -alias wakeline \
+    -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=Wakeline"   # asks for a password
+base64 -w0 wakeline-android.p12 |
+    gh secret set ANDROID_KEYSTORE --env android-release --repo jm2/wakeline
+gh secret set ANDROID_KEYSTORE_PASSWORD --env android-release --repo jm2/wakeline  # asks for it
+keytool -exportcert -keystore wakeline-android.p12 -alias wakeline | sha256sum | cut -d' ' -f1 |
+    gh variable set ANDROID_CERTIFICATE_SHA256 --repo jm2/wakeline
+```
+
+The secrets belong to the `android-release` environment, which only `v*`
+tags may deploy to. Set that up in Settings → Environments, with a
+deployment rule for tags matching `v*`. Repository secrets would be
+readable by a workflow run from any branch: `gh secret list --repo
+jm2/wakeline` should show no Android ones.
+
+The release workflow's `android` job builds the package with a throwaway
+key. `android-sign` then signs it again with this one. It checks out and
+runs nothing of the project's, and it stops the release unless the
+certificate is the one `ANDROID_CERTIFICATE_SHA256` names. Without the
+secrets and the variable, a release stops there. Only a tagged release
+uses the environment and gets the key: a dry run's package, and CI's, keep
+the throwaway one.
+
+## Plain archives
+
+To try a build on another machine without the release workflow:
 
 ```sh
 scripts/package.sh            # Linux and Windows archives into dist/
@@ -42,7 +149,7 @@ This builds the `dist` profile (release, stripped, thin LTO) and writes:
 
 | Archive | Contents |
 |---|---|
-| `wakeline-VERSION-linux-x86_64.tar.gz` | both binaries, `wakeline.desktop`, the icon |
+| `wakeline-VERSION-linux-x86_64.tar.gz` | both binaries, `io.github.jm2.Wakeline.desktop`, the icon |
 | `wakeline-VERSION-windows-x86_64.zip` | `wakeline.exe` (no console window), `wakeline-server.exe` |
 | `wakeline-VERSION-source.tar.gz` | `git archive` of HEAD |
 
@@ -51,9 +158,9 @@ THIRD-PARTY-LICENSES.txt. The Windows executables don't need any DLLs
 besides Windows' own: the C runtime is linked statically. A full build of
 both took about 13 minutes each on a 4-core cloud machine.
 
-**What a release must include (GPL-3.0).** Publish the source archive in the
-same place as the binaries, and package from a clean, committed tree; the
-script warns if the tree has changes. THIRD-PARTY-LICENSES.txt
+**What any build handed out must include (GPL-3.0).** The source of
+exactly what was built: the script makes it from a clean, committed tree,
+and refuses a tree with changes. THIRD-PARTY-LICENSES.txt
 (`scripts/notices.sh`) holds the licence of every crate in the binaries,
 generated by [cargo-about](https://github.com/EmbarkStudios/cargo-about)
 from `packaging/about.toml`, and the OFL for the interface font (Fira
@@ -76,9 +183,12 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 `.cargo/config.toml` points the target at the MinGW-w64 linker and links the
-C runtime statically. Releases use the GNU target rather than MSVC: the
-MinGW toolchain is free software, while the MSVC target needs Microsoft's
-SDK and runtime libraries, which come under Microsoft's own licence.
+C runtime statically. This is for checking and trying a Windows build from
+Linux. Releases are built on Windows itself, with the MSVC target, by
+`scripts/package-windows.ps1` in `release.yml` (x86_64 on Windows Server
+2025, aarch64 on Windows 11 on Arm). The sibling projects build theirs with
+the `gnullvm` target under MSYS2, for the GTK and GStreamer libraries they
+link; Wakeline links none, so it uses rustup's default Windows toolchain.
 
 **Testing under Wine.** nodewright found that rendering and its balance
 runner work under Wine, but networking doesn't: the QUIC library sets UDP
@@ -98,7 +208,8 @@ Without a display, run it under `Xvfb`.
 ## macOS
 
 ```sh
-scripts/bundle-macos.sh       # on a Mac: dist/Wakeline.app and wakeline-VERSION-macos.zip
+scripts/bundle-macos.sh         # on a Mac: dist/Wakeline.app and wakeline-VERSION-macos.zip
+scripts/bundle-macos.sh --dmg   # or a disk image: dist/wakeline-macos-universal.dmg (as release.yml does)
 ```
 
 The script builds for Apple silicon and Intel, joins the two into one
@@ -118,9 +229,9 @@ Still open for the owner:
   ("can't be verified") until the user right-clicks it and picks Open.
   Signing with a Developer ID and notarizing it needs a paid Apple Developer
   account.
-- **Bundle identifier.** `org.wakeline.Wakeline` is a placeholder. macOS
-  keys an app's permissions (such as local network access) to it, so pick
-  the final one before the first release.
+- **Bundle identifier.** `io.github.jm2.Wakeline`, as the Flatpak's app
+  ID and the sibling projects' (Transom, Balun). macOS keys an app's
+  permissions (such as local network access) to it, so it stays.
 
 ## Android
 
@@ -214,14 +325,19 @@ run an emulator, so nothing has run on Android yet: the touch controls,
 the safe area, Back, the keyboard, sound, and speed on phone GPUs all want
 a first try on a phone or emulator.
 
-Signing: the script makes a debug key in `target/android/debug.keystore`.
-Release builds take `WAKELINE_KEYSTORE`, `WAKELINE_KEYSTORE_PASS` and
-`WAKELINE_KEY_ALIAS`. For the owner to decide before a release:
-
-- **The release key.** Every update must be signed with the same key, so it
-  needs keeping safe (or Google Play's app signing holding it).
-- **The package name.** `org.wakeline.wakeline` is a placeholder, like
-  the macOS bundle identifier; it can't change once the app is published.
+Signing:
+- With `WAKELINE_KEYSTORE`, `WAKELINE_KEYSTORE_PASS` and
+  `WAKELINE_KEY_ALIAS`, the script signs with that key. The password goes
+  to the signing tools through the environment, never on a command line.
+- Without them, it signs with a debug key it makes in
+  `target/android/debug.keystore`. A `dist` or `--bundle` build does that
+  only with `--debug-key`, since an app signed with that key can't be
+  updated by one signed with the release key. Releases are signed in the
+  release workflow ([Android signing](#android-signing)).
+- **The package name.** `io.github.jm2.wakeline`, as the sibling
+  projects' (`io.github.jm2.transom`, `io.github.jm2.balun`). It can't
+  change once the app is published: Android treats a new name as another
+  app.
 
 ### Google Play
 
@@ -238,7 +354,7 @@ the bundle with jarsigner from the JDK, with the same key as the APK.
 Play wants the bundle signed with an *upload key*, and signs the APKs it
 serves with an app signing key that it holds (Play App Signing), so a lost
 upload key can be replaced. Keep the debug key for local tests only; the
-script warns when it signs a bundle with it.
+script signs a bundle with it only when asked (`--debug-key`).
 
 Phones with 16 KB memory pages (Android 15 and later) can only load native
 code linked for them, and Play requires that of apps targeting Android 15
@@ -279,23 +395,35 @@ and re-rendering unchanged sources gives the same bytes.
 
 ## Continuous builds
 
-A GitHub Actions workflow (`.github/workflows/ci.yml`, as in nodewright,
-added to the repository separately) runs on every push and pull request:
+GitHub Actions workflows, as in the sibling projects. Workflow files are
+added to the repository separately.
 
+`.github/workflows/ci.yml` runs on every push and pull request:
 - **Linux:** `cargo fmt --check`, clippy with warnings as errors, and
   `cargo test`.
+- **Scripts:** the release check's tests, the workflow rules
+  (`scripts/test_workflows.py`: actions pinned by commit, containers by
+  digest, no checkout keeps its token, every job has a timeout), and
+  `bash -n` over the shell scripts.
 - **Licences:** cargo-deny (`deny.toml`) checks that every dependency's
-  licence is on the same list as `packaging/about.toml` and that every crate
-  comes from crates.io. A second, non-blocking job reports security
+  licence is on the same list as `packaging/about.toml`, and that every
+  crate comes from crates.io. A second, non-blocking job reports security
   advisories.
 - **Windows:** a `cargo check` of both binaries against the MinGW target.
-- **Android:** `scripts/build-android.sh --profile release` with the
-  runner's newest NDK: the fat APK for phones (arm64) and x86_64 emulators,
-  kept as the run's `wakeline-android` download, signed with a throwaway
-  debug key: each run's key differs, so uninstall the previous one before
-  installing the next.
+- **Android:** `scripts/build-android.sh --profile release --debug-key`
+  with the runner's newest NDK: the fat APK for phones (arm64) and x86_64
+  emulators.
+  - On pushes to main, it's kept as the run's `wakeline-android`
+    download for two weeks.
+  - It's signed with a throwaway debug key, and each run's key differs, so
+    uninstall the previous one before installing the next.
 
-All but the Android job have been run locally with the same commands (and
-cargo-deny 0.22.3); the workflow itself first runs once it's added. Not in
-CI yet: release archives (`scripts/package.sh`) and the macOS bundle, which
-needs a macOS runner (`scripts/bundle-macos.sh`).
+`.github/workflows/advisories.yml` checks main's `Cargo.lock` and the
+latest release's against the RustSec advisory database every day.
+`.github/dependabot.yml` proposes updates to the pinned actions and the
+crates, a week after each is released.
+
+`.github/workflows/release.yml` builds releases ([Releases](#releases)).
+
+Run locally with the same commands (and cargo-deny 0.22.3): every CI job but
+Android's. The workflows themselves first run once they're added.

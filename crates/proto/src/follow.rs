@@ -14,6 +14,18 @@ use crate::{Clock, HASH_EVERY, Stamped, Sync, Timeline};
 /// keyframe.
 pub const CLIENT_KEEP: u32 = 2000;
 
+/// The most ticks one [`Follower::advance`] steps, so a frame never stalls
+/// for long, and how far behind the host's present (in seconds) a follower
+/// may fall before it asks for a keyframe instead of catching up.
+const STEP_MOST: Tick = 2000;
+const BEHIND_MOST_S: u32 = 30;
+/// How far ahead of the follower (in seconds) a relayed input or a hash
+/// may be, and how many inputs and hashes it holds: a host sends nothing
+/// near these, so past them it isn't one to follow.
+const AHEAD_MOST_S: u32 = 30;
+const INPUTS_MOST: usize = 65_536;
+const HASHES_MOST: usize = 64;
+
 pub struct Follower {
     pub timeline: Timeline,
     pub names: Vec<String>,
@@ -34,7 +46,10 @@ pub struct Follower {
 }
 
 impl Follower {
-    pub fn new(sync: Sync) -> Follower {
+    /// Following the match a keyframe starts, if it hangs together
+    /// ([`Sync::check`]).
+    pub fn new(sync: Sync) -> Result<Follower, String> {
+        sync.check()?;
         let Sync {
             mut world,
             inputs,
@@ -50,7 +65,7 @@ impl Follower {
             inputs
                 .iter()
                 .filter(|s| s.player == y)
-                .map(|s| s.seq + 1)
+                .map(|s| s.seq.saturating_add(1))
                 .max()
                 .unwrap_or(0)
                 .max(next_seq)
@@ -70,19 +85,25 @@ impl Follower {
         for s in inputs {
             let _ = f.timeline.insert(s);
         }
-        f
+        Ok(f)
     }
 
-    /// A keyframe for the match already being followed.
-    pub fn resync(&mut self, sync: Sync) {
-        let (seq, checked, desyncs) = (self.next_seq, self.checked, self.desyncs);
-        let unconfirmed = std::mem::take(&mut self.unconfirmed);
-        *self = Follower::new(sync);
-        self.next_seq = self.next_seq.max(seq);
-        self.checked = checked;
-        self.desyncs = desyncs;
+    /// A keyframe for the match already being followed. One that doesn't
+    /// hang together leaves the follower as it was.
+    pub fn resync(&mut self, sync: Sync) -> Result<(), String> {
+        let mut next = Follower::new(sync)?;
+        next.next_seq = next.next_seq.max(self.next_seq);
+        next.checked = self.checked;
+        next.desyncs = self.desyncs;
         // Ours still in flight will be relayed after the keyframe.
-        self.unconfirmed = unconfirmed;
+        next.unconfirmed = std::mem::take(&mut self.unconfirmed);
+        *self = next;
+        Ok(())
+    }
+
+    /// `secs` seconds of ticks.
+    fn ticks(&self, secs: u32) -> Tick {
+        self.timeline.world().rules.tick_hz.saturating_mul(secs)
     }
 
     /// The player's own input, now: applied at once, and returned to send.
@@ -94,7 +115,7 @@ impl Follower {
             seq: self.next_seq,
             input,
         };
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.wrapping_add(1);
         let _ = self.timeline.insert(s);
         self.unconfirmed.push((s.seq, s.tick));
         Some(s)
@@ -102,6 +123,17 @@ impl Follower {
 
     /// An input the host relayed.
     pub fn relayed(&mut self, s: Stamped) {
+        let ahead = self
+            .timeline
+            .tick()
+            .saturating_add(self.ticks(AHEAD_MOST_S));
+        if usize::from(s.player) >= self.names.len() || s.tick > ahead {
+            return;
+        }
+        if self.timeline.input_count() >= INPUTS_MOST {
+            self.lost = true;
+            return;
+        }
         if Some(s.player) == self.you {
             self.unconfirmed.retain(|&(seq, _)| seq != s.seq);
         }
@@ -112,6 +144,17 @@ impl Follower {
 
     /// The host's hash for a settled tick.
     pub fn host_hash(&mut self, tick: Tick, hash: u64) {
+        if tick
+            > self
+                .timeline
+                .tick()
+                .saturating_add(self.ticks(AHEAD_MOST_S))
+        {
+            return;
+        }
+        if self.pending_hashes.len() >= HASHES_MOST {
+            self.pending_hashes.remove(0);
+        }
         self.pending_hashes.push((tick, hash));
         self.check_hashes();
     }
@@ -142,9 +185,19 @@ impl Follower {
 
     /// Run the world up to one tick past the host's present (so what's drawn
     /// between the last two ticks is the present), by `clock` at `local_us`.
+    ///
+    /// At most [`STEP_MOST`] ticks at a time; a follower that has fallen
+    /// further behind than a keyframe would put it asks for one.
     pub fn advance(&mut self, clock: &Clock, local_us: u64) {
         if let Some((tick, _)) = clock.host_tick(local_us) {
-            self.timeline.advance_to(tick + 1);
+            let now = self.timeline.tick();
+            let target = tick.saturating_add(1);
+            if target.saturating_sub(now) > self.ticks(BEHIND_MOST_S) {
+                self.lost = true;
+                return;
+            }
+            self.timeline
+                .advance_to(target.min(now.saturating_add(STEP_MOST)));
             if self.timeline.tick().is_multiple_of(HASH_EVERY) || !self.pending_hashes.is_empty() {
                 self.check_hashes();
             }
@@ -176,7 +229,7 @@ mod tests {
     fn hashes_wait_for_the_host_to_rule_on_our_inputs() {
         let world = World::new(Ruleset::default(), 2, 0);
         let mut host = crate::Timeline::new(world.clone(), 300);
-        let mut f = Follower::new(sync(&world));
+        let mut f = Follower::new(sync(&world)).unwrap();
         f.timeline.advance_to(5000);
         // Our turn, at the tick we last showed...
         let guess = f.local(Input::Turn(Turn::Left)).unwrap();
@@ -199,12 +252,64 @@ mod tests {
     #[test]
     fn numbering_carries_on_through_a_keyframe() {
         let world = World::new(Ruleset::default(), 2, 0);
-        let mut f = Follower::new(sync(&world));
+        let mut f = Follower::new(sync(&world)).unwrap();
         let a = f.local(Input::Turn(Turn::Left)).unwrap();
         let b = f.local(Input::Turn(Turn::Right)).unwrap();
         // A keyframe that predates both (they're still in flight).
-        f.resync(sync(&world));
+        f.resync(sync(&world)).unwrap();
         let c = f.local(Input::Brake(true)).unwrap();
         assert!(c.seq > a.seq && c.seq > b.seq);
+    }
+
+    #[test]
+    fn a_host_far_from_the_truth_is_not_followed_off_a_cliff() {
+        let world = World::new(Ruleset::default(), 2, 0);
+        let mut f = Follower::new(sync(&world)).unwrap();
+        // A clock that says the host is days ahead: no catching up to it.
+        let mut clock = Clock::new(1000);
+        clock.sample(0, 4_000_000_000_000, 100);
+        f.advance(&clock, 100);
+        assert!(f.lost);
+        assert_eq!(f.timeline.tick(), 0);
+        // A few seconds behind: caught up a step at a time.
+        f.lost = false;
+        let mut clock = Clock::new(1000);
+        clock.sample(0, 5_000_000, 100);
+        f.advance(&clock, 100);
+        assert_eq!(f.timeline.tick(), STEP_MOST);
+        assert!(!f.lost);
+        // Inputs and hashes for far-off ticks or riders who aren't there
+        // are let go.
+        let far = Stamped {
+            tick: 1_000_000_000,
+            player: 0,
+            seq: 0,
+            input: Input::Brake(true),
+        };
+        f.relayed(far);
+        f.relayed(Stamped {
+            tick: f.timeline.tick(),
+            player: 9,
+            ..far
+        });
+        f.host_hash(1_000_000_000, 7);
+        assert_eq!(f.timeline.input_count(), 0);
+        assert!(f.pending_hashes.is_empty());
+        for t in 0..100 {
+            f.host_hash(f.timeline.tick() + 1 + t, 7);
+        }
+        assert!(f.pending_hashes.len() <= HASHES_MOST);
+    }
+
+    #[test]
+    fn a_keyframe_that_doesnt_hang_together_changes_nothing() {
+        let world = World::new(Ruleset::default(), 2, 0);
+        let mut f = Follower::new(sync(&world)).unwrap();
+        f.local(Input::Turn(Turn::Left)).unwrap();
+        let mut bad = sync(&world);
+        bad.world.rules.arena = u32::MAX;
+        assert!(Follower::new(bad.clone()).is_err());
+        assert!(f.resync(bad).is_err());
+        assert_eq!(f.unconfirmed.len(), 1);
     }
 }

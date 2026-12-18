@@ -114,7 +114,8 @@ fn open(
 ) -> RemoteLink {
     let (to_net, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
     let (events, from_net) = mpsc::channel();
-    let name = name.to_string();
+    // The host takes no more (and a hello must stay small).
+    let name = proto::clean_text(name, proto::NAME_MOST);
     let thread = std::thread::Builder::new()
         .name("wakeline-link".into())
         .spawn(move || {
