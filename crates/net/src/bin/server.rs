@@ -6,13 +6,17 @@
 //!                 [--port P] [--name NAME] [--arena CELLS]
 //!                 [--mode standing|points|deathmatch] [--rounds N]
 //!                 [--minutes N] [--kills N] [--trail CELLS]
-//!                 [--window MS] [--no-advert]
+//!                 [--window MS] [--grace SECS] [--no-stand-in] [--no-advert]
 //! ```
 //!
 //! `--rounds` is the round wins that take a standing match, or the rounds
 //! in a points match; `--minutes` and `--kills` end a deathmatch; `--trail`
 //! is how much of each trail stands (0 for all of it). Each mode has its
 //! own defaults.
+//!
+//! A player whose connection drops mid-match keeps their rider, and a bot
+//! rides it until they're back: after `--grace` seconds (default 0, since
+//! a cycle nobody steers soon crashes), or never with `--no-stand-in`.
 
 use std::process::ExitCode;
 
@@ -68,13 +72,17 @@ fn run() -> Result<(), String> {
             "--kills" => kills = Some(num::<u16>(args.next(), "--kills")?),
             "--trail" => trail = Some(num::<u32>(args.next(), "--trail")?),
             "--window" => cfg.window_ms = num(args.next(), "--window")?,
+            "--grace" => {
+                cfg.grace_ms = num::<u32>(args.next(), "--grace")?.saturating_mul(1000);
+            }
+            "--no-stand-in" => cfg.stand_in = false,
             "--no-advert" => cfg.advertise = false,
             "-h" | "--help" => {
                 return Err("usage: wakeline-server [--humans N] [--bots N] \
                             [--level easy|normal|hard] [--port P] [--name NAME] \
                             [--arena CELLS] [--mode standing|points|deathmatch] \
                             [--rounds N] [--minutes N] [--kills N] [--trail CELLS] \
-                            [--window MS] [--no-advert]"
+                            [--window MS] [--grace SECS] [--no-stand-in] [--no-advert]"
                     .into());
             }
             other => return Err(format!("unknown option {other}")),

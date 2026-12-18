@@ -131,7 +131,10 @@ cargo run --release -p net --bin wakeline-server -- --humans 2 --bots 3
 cargo run --release -p net --bin wakeline-server -- --humans 4 --mode deathmatch --minutes 10
 ```
 
-Games listen on UDP port 47430 by default.
+Games listen on UDP port 47430 by default. A rider whose connection drops
+keeps their place until the match ends, with a bot riding for them, and
+the game reconnects them on its own (`--grace SECS` makes the bot wait,
+`--no-stand-in` leaves the rider unsteered).
 
 ## Layout
 

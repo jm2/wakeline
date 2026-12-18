@@ -373,6 +373,13 @@ fn just_sped_up(w: &sim::World) -> bool {
 
 /// The centre banner: (big line, small line).
 pub fn banner(s: &Session) -> (String, String) {
+    if let Some(r) = &s.retry {
+        let secs = net::clock_us().saturating_sub(r.since) / 1_000_000;
+        return (
+            "Reconnecting".into(),
+            format!("Lost the connection to the host {secs} s ago"),
+        );
+    }
     if s.paused() && matches!(s.status, Status::Lobby | Status::Racing) {
         return (
             "Paused".into(),
@@ -527,6 +534,9 @@ pub fn update(
             }
             if !p.active {
                 name.push_str("  left");
+            } else if let Some(note) = s.rider_note(r.0 as u16) {
+                name.push_str("  ");
+                name.push_str(note);
             }
             if t.0 != name {
                 t.0 = name;

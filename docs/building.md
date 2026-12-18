@@ -175,6 +175,10 @@ On Android:
 - A game the app hosts (solo or LAN) pauses while the app is in the
   background, for everyone in it (ADR 0011): no time passes, the other
   riders see why, and their turns are refused until it's back.
+- A rider in someone else's game whose app Android freezes in the
+  background (or whose host's app it freezes) gets back to their rider once
+  both are running again, within two minutes; a bot rides it meanwhile
+  (ADR 0012).
 - No gamepads yet.
 - LAN discovery: Android only passes mDNS traffic to an app holding a
   Wi-Fi multicast lock (ADR 0008). The app takes one through JNI while the

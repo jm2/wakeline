@@ -41,6 +41,7 @@ impl Follower {
             names,
             bots,
             you,
+            next_seq,
         } = sync;
         world.after_load();
         // Keep numbering past anything already sent (a keyframe after a
@@ -52,6 +53,7 @@ impl Follower {
                 .map(|s| s.seq + 1)
                 .max()
                 .unwrap_or(0)
+                .max(next_seq)
         });
         let mut f = Follower {
             timeline: Timeline::new(world, CLIENT_KEEP),
@@ -166,6 +168,7 @@ mod tests {
             names: vec!["a".into(), "b".into()],
             bots: vec![false; 2],
             you: Some(1),
+            next_seq: 0,
         }
     }
 

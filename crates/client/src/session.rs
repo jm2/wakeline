@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 
 use bevy::prelude::*;
 use net::{Fingerprint, Link, LinkEvent};
-use proto::{ClientMsg, Clock, Follower, Lobby, ServerMsg};
+use proto::{ClientMsg, Clock, Follower, Lobby, SeatToken, ServerMsg};
 use sim::{Event, Input, Ruleset, Tick, World};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +62,22 @@ impl Options {
     }
 }
 
+/// After a dropped connection: how long to keep trying to get back into
+/// the match, and how long to wait between tries (µs). The host keeps the
+/// rider until the match ends, but one that hasn't answered for this long
+/// has likely gone.
+const RETRY_FOR_US: u64 = 120_000_000;
+const RETRY_EVERY_US: u64 = 2_000_000;
+
+/// Trying to get back into the match after the connection dropped: since
+/// when (local µs), when to try next, and why it dropped.
+#[derive(Clone, Debug)]
+pub struct Retry {
+    pub since: u64,
+    next: u64,
+    pub why: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Connecting,
@@ -77,6 +93,13 @@ pub struct Session {
     pub hosting: Option<net::ServerHandle>,
     link: Option<Conn>,
     browser: Option<net::discovery::Browser>,
+    /// The host across the network, to connect to again if it's lost.
+    remote: Option<SocketAddr>,
+    /// The host's word for this player, from its welcome: shown again, it
+    /// gets the player's rider back after a dropped connection.
+    token: Option<SeatToken>,
+    /// The connection dropped mid-match; trying to get back in.
+    pub retry: Option<Retry>,
     pub status: Status,
     pub host_name: String,
     pub fingerprint: Option<Fingerprint>,
@@ -127,6 +150,9 @@ impl Session {
             hosting: None,
             link: None,
             browser: None,
+            remote: None,
+            token: None,
+            retry: None,
             status: Status::Connecting,
             host_name: String::new(),
             fingerprint: None,
@@ -202,6 +228,8 @@ impl Session {
             },
             (None, Mode::Join { addr, pin }) => {
                 s.link = Some(Conn::new(net::connect(*addr, *pin, &opts.name)));
+                s.remote = Some(*addr);
+                s.fingerprint = *pin;
             }
             (None, _) => match net::discovery::Browser::new() {
                 Ok(b) => s.browser = Some(b),
@@ -276,10 +304,32 @@ impl Session {
             .map_or("?", String::as_str)
     }
 
-    /// The player's own input: applied now, and sent. Not while the game is
-    /// paused: the host would refuse it.
+    /// The world is held still: the host has paused the game, or the
+    /// connection dropped and we're trying to get back in.
+    pub fn held(&self) -> bool {
+        self.paused() || self.retry.is_some()
+    }
+
+    /// How the player riding `p` is doing, for the standings: away after a
+    /// dropped connection, or away with a bot riding for them.
+    pub fn rider_note(&self, p: u16) -> Option<&'static str> {
+        let seat = self
+            .lobby
+            .as_ref()?
+            .seats
+            .iter()
+            .find(|s| s.rider == Some(p))?;
+        match (seat.away, seat.stand_in) {
+            (true, true) => Some("bot riding"),
+            (true, false) => Some("away"),
+            _ => None,
+        }
+    }
+
+    /// The player's own input: applied now, and sent. Not while the world
+    /// is held: the host would refuse it, or can't hear it.
     pub fn input(&mut self, input: Input) {
-        if self.paused() {
+        if self.held() {
             return;
         }
         if let Input::Brake(b) = input {
@@ -306,37 +356,78 @@ impl Session {
 
 /// Messages in, clock pings out.
 pub fn receive(mut s: ResMut<Session>) {
-    let s = &mut *s;
-    if let Some(b) = s.browser.as_mut() {
-        let found = b
-            .poll()
-            .into_iter()
-            .find(|g| g.info.major == proto::PROTOCOL_MAJOR && !g.addrs.is_empty());
-        if let Some(g) = found {
-            s.link = Some(Conn::new(net::connect(
-                g.addrs[0],
-                g.info.fingerprint,
-                &s.opts.name,
-            )));
-            s.browser = None;
+    s.poll(net::clock_us());
+}
+
+impl Session {
+    /// Messages in, clock pings out, and the next try to get back in after
+    /// a dropped connection; at `now` (local µs).
+    pub fn poll(&mut self, now: u64) {
+        if let Some(b) = self.browser.as_mut() {
+            let found = b
+                .poll()
+                .into_iter()
+                .find(|g| g.info.major == proto::PROTOCOL_MAJOR && !g.addrs.is_empty());
+            if let Some(g) = found {
+                self.link = Some(Conn::new(net::connect(
+                    g.addrs[0],
+                    g.info.fingerprint,
+                    &self.opts.name,
+                )));
+                self.remote = Some(g.addrs[0]);
+                self.fingerprint = g.info.fingerprint;
+                self.browser = None;
+            }
+        }
+        self.retry_now(now);
+        let Some(link) = self.link.as_mut().map(Conn::get) else {
+            return;
+        };
+        // Quick pings until the clock settles, then ten a second.
+        let every = if self.pings < 12 { 15_000 } else { 100_000 };
+        if now.saturating_sub(self.last_ping) >= every {
+            link.send(ClientMsg::Ping { sent_us: now });
+            self.last_ping = now;
+            self.pings += 1;
+        }
+        let events: Vec<LinkEvent> = std::iter::from_fn(|| link.try_recv()).collect();
+        for ev in events {
+            self.handle(ev, now);
+            if self.link.is_none() {
+                break;
+            }
         }
     }
-    let Some(link) = s.link.as_mut().map(Conn::get) else {
-        return;
-    };
-    let now = net::clock_us();
-    // Quick pings until the clock settles, then ten a second.
-    let every = if s.pings < 12 { 15_000 } else { 100_000 };
-    if now.saturating_sub(s.last_ping) >= every {
-        link.send(ClientMsg::Ping { sent_us: now });
-        s.last_ping = now;
-        s.pings += 1;
+
+    /// While trying to get back in: start the next try when it's due, or
+    /// give up.
+    fn retry_now(&mut self, now: u64) {
+        if self.link.is_some() {
+            return;
+        }
+        let (Some(r), Some(addr), Some(fp), Some(token)) = (
+            self.retry.as_mut(),
+            self.remote,
+            self.fingerprint,
+            self.token,
+        ) else {
+            return;
+        };
+        if now.saturating_sub(r.since) > RETRY_FOR_US {
+            let why = format!("Lost the connection to the host ({}).", r.why);
+            self.retry = None;
+            self.status = Status::Closed(why);
+        } else if now >= r.next {
+            r.next = u64::MAX;
+            self.link = Some(Conn::new(net::reconnect(addr, fp, &self.opts.name, token)));
+        }
     }
-    while let Some(ev) = link.try_recv() {
+
+    fn handle(&mut self, ev: LinkEvent, now: u64) {
         match ev {
             LinkEvent::Connected { fingerprint } => {
                 if fingerprint.is_some() {
-                    s.fingerprint = fingerprint;
+                    self.fingerprint = fingerprint;
                 }
             }
             LinkEvent::Pong {
@@ -344,83 +435,123 @@ pub fn receive(mut s: ResMut<Session>) {
                 host_us,
                 recv_us,
             } => {
-                if sent_us >= s.pings_from {
-                    s.clock.sample(sent_us, host_us, recv_us);
+                if sent_us >= self.pings_from {
+                    self.clock.sample(sent_us, host_us, recv_us);
                 }
             }
             LinkEvent::Msg(m) => match m {
-                ServerMsg::Welcome { host, tick_hz } => {
-                    s.host_name = host;
-                    s.clock = Clock::new(tick_hz);
-                    s.pings = 0;
-                    s.last_ping = 0;
-                    if s.status == Status::Connecting {
-                        s.status = Status::Lobby;
+                ServerMsg::Welcome {
+                    host,
+                    tick_hz,
+                    token,
+                } => {
+                    self.token = Some(token);
+                    if self.retry.take().is_some() {
+                        info!("back in the match");
+                    }
+                    self.host_name = host;
+                    self.clock = Clock::new(tick_hz);
+                    self.pings = 0;
+                    self.last_ping = 0;
+                    if self.status == Status::Connecting {
+                        self.status = Status::Lobby;
                     }
                 }
-                ServerMsg::Refused { reason } => s.status = Status::Closed(reason),
+                ServerMsg::Refused { reason } => {
+                    self.retry = None;
+                    self.status = Status::Closed(reason);
+                }
                 ServerMsg::Lobby(l) => {
-                    let resumed = s.lobby.as_ref().is_some_and(|o| o.paused) && !l.paused;
-                    s.lobby = Some(l);
+                    let resumed = self.lobby.as_ref().is_some_and(|o| o.paused) && !l.paused;
+                    self.lobby = Some(l);
                     if resumed {
                         // The host's clock stood still while ours didn't:
                         // set ours again from fresh pings.
-                        s.clock.reset();
-                        s.pings = 0;
-                        s.last_ping = 0;
-                        s.pings_from = now + 1;
+                        self.clock.reset();
+                        self.pings = 0;
+                        self.last_ping = 0;
+                        self.pings_from = now + 1;
                     }
                 }
                 ServerMsg::Sync(sync) => {
                     // A keyframe or a new match: either way, keep numbering
                     // inputs past every one already sent, so none is taken
                     // for a copy of an earlier one and dropped by the host.
-                    match s.follower.as_mut() {
+                    match self.follower.as_mut() {
                         Some(f) => f.resync(*sync),
-                        None => s.follower = Some(Follower::new(*sync)),
+                        None => self.follower = Some(Follower::new(*sync)),
                     }
-                    let f = s.follower.as_ref().expect("just set");
+                    let f = self.follower.as_ref().expect("just set");
                     info!(
                         "following the match from tick {} ({} riders)",
                         f.timeline.tick(),
                         f.names.len()
                     );
-                    s.braking = f
+                    self.braking = f
                         .you
                         .and_then(|y| f.timeline.world().players.get(usize::from(y)))
                         .is_some_and(|p| p.braking);
-                    s.autopilot = match (s.opts.autoplay, f.you) {
-                        (true, Some(y)) => Some(ai::Bot::new(y, ai::Level::Hard, s.opts.seed)),
+                    self.autopilot = match (self.opts.autoplay, f.you) {
+                        (true, Some(y)) => Some(ai::Bot::new(y, ai::Level::Hard, self.opts.seed)),
                         _ => None,
                     };
-                    s.status = Status::Racing;
+                    self.status = Status::Racing;
                 }
                 ServerMsg::Input(i) => {
-                    if let Some(f) = s.follower.as_mut() {
+                    if let Some(f) = self.follower.as_mut() {
                         f.relayed(i);
                     }
                 }
                 ServerMsg::Hash { tick, hash } => {
-                    if let Some(f) = s.follower.as_mut() {
+                    if let Some(f) = self.follower.as_mut() {
                         f.host_hash(tick, hash);
                     }
                 }
                 ServerMsg::Pong { .. } => {}
             },
             LinkEvent::Closed(why) => {
-                s.status = Status::Closed(why);
-                s.link = None;
-                return;
+                self.retry = None;
+                self.link = None;
+                // A refusal already said why.
+                if !matches!(self.status, Status::Closed(_)) {
+                    self.status = Status::Closed(why);
+                }
+            }
+            // The network lost the host mid-match: try to get back in
+            // (ADR 0011). Before a match there's nothing to get back to.
+            LinkEvent::Lost(why) => {
+                self.link = None;
+                let rejoin = self.status == Status::Racing
+                    && self.token.is_some()
+                    && self.remote.is_some()
+                    && self.fingerprint.is_some();
+                if !rejoin {
+                    self.retry = None;
+                    if !matches!(self.status, Status::Closed(_)) {
+                        self.status = Status::Closed(why);
+                    }
+                    return;
+                }
+                if self.retry.is_none() {
+                    warn!("lost the connection to the host ({why}): reconnecting");
+                }
+                let since = self.retry.as_ref().map_or(now, |r| r.since);
+                self.retry = Some(Retry {
+                    since,
+                    next: now + RETRY_EVERY_US,
+                    why,
+                });
             }
         }
     }
 }
 
 /// Run the match to the host's present; collect what happened. While the
-/// host has paused the game, the world stands still where it is.
+/// world is held (the host paused, or the connection dropped), it stands
+/// still where it is.
 pub fn advance(mut s: ResMut<Session>) {
     let s = &mut *s;
-    if s.paused() {
+    if s.held() {
         s.events.clear();
         return;
     }
@@ -459,5 +590,164 @@ pub fn advance(mut s: ResMut<Session>) {
         if let Some(l) = s.link.as_mut().map(Conn::get) {
             l.send(ClientMsg::WantKeyframe);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// A UDP relay to a host, as a network that can drop out: while `cut`,
+    /// nothing gets through either way.
+    struct Relay {
+        addr: SocketAddr,
+        cut: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Relay {
+        fn new(host: SocketAddr) -> Relay {
+            let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for s in [&front, &back] {
+                s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            }
+            let addr = front.local_addr().unwrap();
+            let cut = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let player = Arc::new(Mutex::new(None::<SocketAddr>));
+            let pass = |from: UdpSocket, to: UdpSocket, outbound: bool| {
+                let (cut, stop, player) = (cut.clone(), stop.clone(), player.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 65536];
+                    while !stop.load(Relaxed) {
+                        let Ok((n, sender)) = from.recv_from(&mut buf) else {
+                            continue;
+                        };
+                        let dest = if outbound {
+                            *player.lock().unwrap() = Some(sender);
+                            Some(host)
+                        } else {
+                            *player.lock().unwrap()
+                        };
+                        if let Some(d) = dest
+                            && !cut.load(Relaxed)
+                        {
+                            let _ = to.send_to(&buf[..n], d);
+                        }
+                    }
+                });
+            };
+            pass(front.try_clone().unwrap(), back.try_clone().unwrap(), true);
+            pass(back, front, false);
+            Relay { addr, cut, stop }
+        }
+    }
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.stop.store(true, Relaxed);
+        }
+    }
+
+    fn host() -> net::ServerHandle {
+        net::start(net::ServerConfig {
+            rules: Ruleset {
+                countdown_ms: 300,
+                round_end_ms: 300,
+                rounds_to_win: 0,
+                ..Ruleset::default()
+            },
+            humans: 2,
+            bots: Vec::new(),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            start_delay_ms: 0,
+            ..net::ServerConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn joining(addr: SocketAddr, pin: Option<Fingerprint>) -> Session {
+        Session::start(Options {
+            mode: Mode::Join { addr, pin },
+            name: "Guest".into(),
+            ..Options::backdrop(1)
+        })
+    }
+
+    /// Polls with the real clock until `done`, or `secs` seconds.
+    fn run(s: &mut Session, secs: u64, done: impl Fn(&Session) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            s.poll(net::clock_us());
+            if done(s) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The network drops out mid-match for longer than QUIC waits: the
+    /// link reports the host lost, the world holds still, and once the
+    /// network is back the token gets the same rider back.
+    #[test]
+    fn a_dropped_connection_comes_back_to_the_same_rider() {
+        let server = host();
+        let _host = server.join_local("Host");
+        let relay = Relay::new(server.addr.unwrap());
+        let mut s = joining(relay.addr, server.fingerprint);
+        assert!(run(&mut s, 10, |s| s.status == Status::Racing
+            && s.you().is_some()));
+        let rider = s.you();
+
+        relay.cut.store(true, Relaxed);
+        assert!(
+            run(&mut s, 20, |s| s.retry.is_some()),
+            "lost: {:?}",
+            s.status
+        );
+        assert!(s.held());
+        assert_eq!(s.status, Status::Racing);
+        relay.cut.store(false, Relaxed);
+        assert!(
+            run(&mut s, 15, |s| s.retry.is_none()),
+            "back in: {:?}",
+            s.status
+        );
+        assert!(run(&mut s, 5, |s| s.you() == rider && !s.held()));
+        assert_eq!(s.status, Status::Racing);
+    }
+
+    #[test]
+    fn reconnecting_gives_up_once_the_host_is_long_gone() {
+        let server = host();
+        let host = server.join_local("Host");
+        let mut s = joining(server.addr.unwrap(), server.fingerprint);
+        assert!(run(&mut s, 10, |s| s.status == Status::Racing));
+        drop(host);
+        drop(server);
+        let now = net::clock_us();
+        s.handle(LinkEvent::Lost("timed out".into()), now);
+        assert!(s.retry.is_some());
+        // Two minutes on, with no way back in meanwhile: it stops trying.
+        s.poll(now + RETRY_FOR_US + 1);
+        assert!(s.retry.is_none());
+        assert_eq!(
+            s.status,
+            Status::Closed("Lost the connection to the host (timed out).".into())
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_before_a_match_just_closes() {
+        let mut s = Session::empty(Options::backdrop(1));
+        s.handle(LinkEvent::Lost("no answer".into()), 0);
+        assert_eq!(s.status, Status::Closed("no answer".into()));
+        assert!(s.retry.is_none());
     }
 }

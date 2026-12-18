@@ -14,7 +14,7 @@ pub mod tls;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-pub use link::{Link, LinkEvent, RemoteLink, connect};
+pub use link::{Link, LinkEvent, RemoteLink, connect, reconnect};
 pub use server::{LocalLink, ServerConfig, ServerHandle, start};
 pub use tls::Fingerprint;
 

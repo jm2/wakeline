@@ -13,14 +13,16 @@
 //! Ticks follow the [`GameClock`], which stands still while the host has
 //! paused the game ([`ServerHandle::set_paused`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use proto::{ClientMsg, HASH_EVERY, Lobby, SeatView, ServerMsg, Stamped, Sync, Timeline};
+use proto::{
+    ClientMsg, HASH_EVERY, Lobby, SeatToken, SeatView, ServerMsg, Stamped, Sync, Timeline,
+};
 use sim::{Input, Phase, Ruleset, Tick, World};
 
 use crate::discovery::{self, GameInfo};
@@ -59,6 +61,7 @@ pub(crate) enum Inbound {
         conn: u64,
         major: u16,
         name: String,
+        resume: Option<SeatToken>,
         out: Outbox,
     },
     Msg {
@@ -146,6 +149,14 @@ pub struct ServerConfig {
     pub start_delay_ms: u32,
     /// From a match ending to the next one's countdown.
     pub rematch_ms: u32,
+    /// How long a rider whose player's connection dropped mid-match waits
+    /// before a bot rides it for them (ADR 0011). A cycle nobody steers
+    /// crashes within seconds, and a dropped connection is only noticed
+    /// once it has been silent for a while, so by default at once.
+    pub grace_ms: u32,
+    /// Whether a bot rides for a dropped player until they come back.
+    /// Without it, their rider goes straight on, unsteered.
+    pub stand_in: bool,
 }
 
 impl Default for ServerConfig {
@@ -165,6 +176,8 @@ impl Default for ServerConfig {
             window_ms: 150,
             start_delay_ms: 1500,
             rematch_ms: 8000,
+            grace_ms: 0,
+            stand_in: true,
         }
     }
 }
@@ -248,6 +261,7 @@ impl ServerHandle {
             conn,
             major: proto::PROTOCOL_MAJOR,
             name: name.to_string(),
+            resume: None,
             out: Outbox::Local(tx.clone()),
         });
         LocalLink {
@@ -351,16 +365,54 @@ struct Conn {
     out: Outbox,
     /// The rider this connection plays in the current match.
     rider: Option<u16>,
+    /// Shows that a later connection is the same player (ADR 0011).
+    token: SeatToken,
 }
 
 struct Rider {
     name: String,
     conn: Option<u64>,
+    /// The player's token: None for bots, and for a player who left on
+    /// purpose (they're out for the rest of the match).
+    token: Option<SeatToken>,
+    /// When the player's connection dropped, while they're away.
+    away_since: Option<Instant>,
+    /// A bot seat's bot, or a bot riding for a player who's away.
     bot: Option<ai::Bot>,
     /// Input numbers already counted (copies come by datagram and stream).
     seen: BTreeSet<u32>,
+    /// The bot's next input number.
     next_seq: u32,
 }
+
+impl Rider {
+    /// Past every input number this rider has used, by its player or by
+    /// a bot (`u32::MAX` is the host's own, for retiring).
+    fn next_number(&self) -> u32 {
+        let player = self.seen.range(..u32::MAX).next_back().map_or(0, |s| s + 1);
+        player.max(self.next_seq)
+    }
+}
+
+/// A fresh random seat token, from the same source as the TLS keys.
+fn new_token() -> SeatToken {
+    let mut t = [0u8; 16];
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut t)
+        .is_err()
+    {
+        // Never expected; a token from the clock still tells players apart.
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        t = n.to_le_bytes();
+    }
+    t
+}
+
+/// Tokens a game remembers, so a player can come back to it.
+const KNOWN_TOKENS: usize = 4096;
 
 enum Stage {
     /// Waiting for players; the match starts at `starts_at` once decided.
@@ -383,6 +435,8 @@ struct Game {
     stage: Stage,
     advert: Option<discovery::Advert>,
     matches: u64,
+    /// Every token this game has given out (the latest [`KNOWN_TOKENS`]).
+    known: VecDeque<SeatToken>,
 }
 
 impl Game {
@@ -396,6 +450,7 @@ impl Game {
             stage: Stage::Lobby { starts_at },
             advert,
             matches: 0,
+            known: VecDeque::new(),
         }
     }
 
@@ -441,6 +496,7 @@ impl Game {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            self.stand_in_for_the_away();
             self.advance();
         }
     }
@@ -451,13 +507,14 @@ impl Game {
                 conn,
                 major,
                 name,
+                resume,
                 out,
-            } => self.join(conn, major, name, out),
-            Inbound::Gone { conn } => self.leave(conn),
+            } => self.join(conn, major, name, resume, out),
+            Inbound::Gone { conn } => self.leave(conn, false),
             Inbound::Msg { conn, msg } => match msg {
                 ClientMsg::Input(s) => self.input(conn, s),
                 ClientMsg::WantKeyframe => self.send_sync(conn),
-                ClientMsg::Leave => self.leave(conn),
+                ClientMsg::Leave => self.leave(conn, true),
                 ClientMsg::Hello { .. } | ClientMsg::Ping { .. } => {}
             },
             Inbound::Pause(p) => {
@@ -469,7 +526,14 @@ impl Game {
         }
     }
 
-    fn join(&mut self, conn: u64, major: u16, name: String, out: Outbox) {
+    fn join(
+        &mut self,
+        conn: u64,
+        major: u16,
+        name: String,
+        resume: Option<SeatToken>,
+        out: Outbox,
+    ) {
         if major != proto::PROTOCOL_MAJOR {
             out.send(Downlink::Msg(ServerMsg::Refused {
                 reason: format!(
@@ -479,23 +543,55 @@ impl Game {
             }));
             return;
         }
-        if self.conns.len() >= 64 {
+        // A token this game never gave out belongs to another game (one
+        // that has ended, on the same address): it gets no place here.
+        if resume.is_some_and(|t| !self.known.contains(&t)) {
+            out.send(Downlink::Msg(ServerMsg::Refused {
+                reason: "That game has ended.".into(),
+            }));
+            return;
+        }
+        // The same player on a connection this one replaces (a phone that
+        // changed networks before the old one was noticed gone).
+        let stale = resume.and_then(|t| {
+            self.conns
+                .iter()
+                .find(|(_, c)| c.token == t)
+                .map(|(&id, _)| id)
+        });
+        if self.conns.len() - usize::from(stale.is_some()) >= 64 {
             out.send(Downlink::Msg(ServerMsg::Refused {
                 reason: "this game is full".into(),
             }));
             return;
         }
+        if let Some(c) = stale.and_then(|id| self.conns.remove(&id)) {
+            c.out.send(Downlink::Msg(ServerMsg::Refused {
+                reason: "You joined this game again from elsewhere.".into(),
+            }));
+        }
+        let name = clean_name(&name, self.conns.values().map(|c| c.name.as_str()));
+        let token = resume.unwrap_or_else(|| {
+            let t = new_token();
+            self.known.push_back(t);
+            if self.known.len() > KNOWN_TOKENS {
+                self.known.pop_front();
+            }
+            t
+        });
         out.send(Downlink::Msg(ServerMsg::Welcome {
             host: self.cfg.name.clone(),
             tick_hz: self.hz(),
+            token,
         }));
-        let name = clean_name(&name, self.conns.values().map(|c| c.name.as_str()));
+        let rider = self.take_back(conn, resume, &name, token);
         self.conns.insert(
             conn,
             Conn {
                 name,
                 out,
-                rider: None,
+                rider,
+                token,
             },
         );
         if matches!(self.stage, Stage::Match { .. }) {
@@ -505,28 +601,102 @@ impl Game {
         self.broadcast_lobby();
     }
 
-    fn leave(&mut self, conn: u64) {
+    /// A rider in this match kept for a player who's back: found by their
+    /// token, or else (an app that restarted) by name, if it's away.
+    fn take_back(
+        &mut self,
+        conn: u64,
+        resume: Option<SeatToken>,
+        name: &str,
+        token: SeatToken,
+    ) -> Option<u16> {
+        let Stage::Match { riders, .. } = &mut self.stage else {
+            return None;
+        };
+        let p = riders.iter().position(|r| match resume {
+            Some(t) => r.token == Some(t),
+            None => r.token.is_some() && r.conn.is_none() && r.name == name,
+        })?;
+        let r = &mut riders[p];
+        r.conn = Some(conn);
+        r.token = Some(token);
+        r.away_since = None;
+        if r.bot.take().is_some() {
+            // Carry on numbering past the bot's inputs.
+            r.next_seq = r.next_number();
+        }
+        Some(p as u16)
+    }
+
+    /// A connection has gone: on purpose (`Leave`) or not (dropped).
+    fn leave(&mut self, conn: u64, on_purpose: bool) {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
+        let mut retire = None;
         if let (
-            Some(r),
+            Some(p),
             Stage::Match {
                 riders, timeline, ..
             },
         ) = (c.rider, &mut self.stage)
         {
-            riders[usize::from(r)].conn = None;
-            let s = Stamped {
-                tick: timeline.tick(),
-                player: r,
-                seq: u32::MAX,
-                input: Input::Retire,
-            };
+            let r = &mut riders[usize::from(p)];
+            r.conn = None;
+            if on_purpose {
+                // Out for the rest of the match, with no coming back to it.
+                r.token = None;
+                retire = Some(Stamped {
+                    tick: timeline.tick(),
+                    player: p,
+                    seq: u32::MAX,
+                    input: Input::Retire,
+                });
+            } else {
+                // Kept for them to come back to (ADR 0011).
+                r.away_since = Some(Instant::now());
+            }
+        }
+        if let Some(s) = retire {
             self.rule_and_relay(s);
         }
         self.check_start();
         self.broadcast_lobby();
+    }
+
+    /// A bot rides for each player who has been away for the grace period,
+    /// until they're back.
+    fn stand_in_for_the_away(&mut self) {
+        if !self.cfg.stand_in {
+            return;
+        }
+        let grace = Duration::from_millis(u64::from(self.cfg.grace_ms));
+        let seed = self.cfg.seed.wrapping_add(self.matches);
+        let Stage::Match {
+            riders, timeline, ..
+        } = &mut self.stage
+        else {
+            return;
+        };
+        let mut changed = false;
+        for (p, r) in riders.iter_mut().enumerate() {
+            let due = r.token.is_some()
+                && r.bot.is_none()
+                && r.away_since.is_some_and(|t| t.elapsed() >= grace)
+                && timeline.world().players.get(p).is_some_and(|x| x.active);
+            if due {
+                r.next_seq = r.next_number();
+                r.bot = Some(ai::Bot::new(
+                    p as u16,
+                    ai::Level::Normal,
+                    seed ^ 0x57a4d ^ p as u64,
+                ));
+                changed = true;
+            }
+        }
+        if changed {
+            self.broadcast_lobby();
+        }
     }
 
     /// In the lobby: once enough people are here, set the start.
@@ -692,6 +862,8 @@ impl Game {
                 riders.push(Rider {
                     name: c.name.clone(),
                     conn: Some(id),
+                    token: Some(c.token),
+                    away_since: None,
                     bot: None,
                     seen: BTreeSet::new(),
                     next_seq: 0,
@@ -707,6 +879,8 @@ impl Game {
             riders.push(Rider {
                 name: names.next(level),
                 conn: None,
+                token: None,
+                away_since: None,
                 bot: Some(ai::Bot::new(
                     p,
                     level,
@@ -752,8 +926,12 @@ impl Game {
             world,
             inputs,
             names: riders.iter().map(|r| r.name.clone()).collect(),
-            bots: riders.iter().map(|r| r.bot.is_some()).collect(),
+            bots: riders
+                .iter()
+                .map(|r| r.bot.is_some() && r.token.is_none())
+                .collect(),
             you: c.rider,
+            next_seq: c.rider.map_or(0, |p| riders[usize::from(p)].next_number()),
         }))));
     }
 
@@ -772,28 +950,40 @@ impl Game {
             }
             _ => None,
         };
+        let seat = |name: String, bot: bool, taken: bool| SeatView {
+            name,
+            bot,
+            taken,
+            rider: None,
+            away: false,
+            stand_in: false,
+        };
         let mut seats: Vec<SeatView> = self
             .conns
             .values()
             .map(|c| SeatView {
-                name: c.name.clone(),
-                bot: false,
-                taken: true,
+                rider: c.rider,
+                ..seat(c.name.clone(), false, true)
             })
             .collect();
+        // Riders kept for players whose connection dropped.
+        if let Stage::Match { riders, .. } = &self.stage {
+            for (p, r) in riders.iter().enumerate() {
+                if r.token.is_some() && r.conn.is_none() {
+                    seats.push(SeatView {
+                        rider: Some(p as u16),
+                        away: true,
+                        stand_in: r.bot.is_some(),
+                        ..seat(r.name.clone(), false, true)
+                    });
+                }
+            }
+        }
         for _ in people..self.cfg.humans {
-            seats.push(SeatView {
-                name: String::new(),
-                bot: false,
-                taken: false,
-            });
+            seats.push(seat(String::new(), false, false));
         }
         for l in &self.cfg.bots {
-            seats.push(SeatView {
-                name: format!("{} bot", l.name()),
-                bot: true,
-                taken: true,
-            });
+            seats.push(seat(format!("{} bot", l.name()), true, true));
         }
         let lobby = Lobby {
             seats,
@@ -927,7 +1117,13 @@ async fn serve(
     )
     .await
     .map_err(|_| "no hello".to_string())??;
-    let ClientMsg::Hello { major, name, .. } = hello else {
+    let ClientMsg::Hello {
+        major,
+        name,
+        resume,
+        ..
+    } = hello
+    else {
         return Err("expected hello".into());
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -936,6 +1132,7 @@ async fn serve(
             conn: id,
             major,
             name,
+            resume,
             out: Outbox::Remote(tx),
         })
         .map_err(|_| "server gone".to_string())?;
@@ -977,6 +1174,10 @@ async fn serve(
                     .await
                     .map_err(|e| e.to_string())?;
             }
+            // The game let this connection go (a refusal, or the end): see
+            // the last of it read before the connection closes.
+            let _ = world.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(1), world.stopped()).await;
             Ok::<(), String>(())
         }
     };

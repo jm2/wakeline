@@ -26,7 +26,7 @@ pub use timeline::{Stats, Timeline, TooOld};
 
 /// Bumped when old and new builds can't understand each other: 1 added the
 /// speed ramp to the ruleset that's sent when a match starts, 2 the match
-/// modes and trail length, 3 the host's pause.
+/// modes and trail length, 3 the host's pause and seat tokens.
 pub const PROTOCOL_MAJOR: u16 = 3;
 pub const PROTOCOL_MINOR: u16 = 0;
 /// ALPN token for QUIC connections. It names the transport, not the protocol
@@ -35,6 +35,11 @@ pub const PROTOCOL_MINOR: u16 = 0;
 pub const ALPN: &[u8] = b"wakeline/0";
 /// World hashes are taken at ticks that are multiples of this.
 pub const HASH_EVERY: Tick = 256;
+
+/// Proof of a place in the game: the welcome gives one, and showing it
+/// again gets the rider back after a dropped connection (ADR 0011).
+/// Random, so it can't be guessed from the rider or the name.
+pub type SeatToken = [u8; 16];
 
 /// An input and the tick it counts at. `seq` numbers each player's inputs,
 /// so a copy that arrives twice (datagram and stream) counts once, and the
@@ -54,6 +59,9 @@ pub enum ClientMsg {
         minor: u16,
         build: String,
         name: String,
+        /// Coming back after a dropped connection, to the rider this token
+        /// holds. A token the host doesn't know is refused.
+        resume: Option<SeatToken>,
     },
     /// The client's own input; the host fills in the player.
     Input(Stamped),
@@ -71,6 +79,9 @@ pub enum ServerMsg {
     Welcome {
         host: String,
         tick_hz: u32,
+        /// Shown again in [`ClientMsg::Hello`] to come back after a dropped
+        /// connection.
+        token: SeatToken,
     },
     Refused {
         reason: String,
@@ -110,6 +121,13 @@ pub struct SeatView {
     pub name: String,
     pub bot: bool,
     pub taken: bool,
+    /// The rider this person rides in the match on, if any.
+    pub rider: Option<u16>,
+    /// Their connection dropped mid-match; the rider is kept for them to
+    /// come back to.
+    pub away: bool,
+    /// A bot rides for them while they're away.
+    pub stand_in: bool,
 }
 
 /// Enough to follow a match: the world at some tick, every input from then
@@ -122,6 +140,10 @@ pub struct Sync {
     pub bots: Vec<bool>,
     /// The receiver's rider, if it has one (it may be watching).
     pub you: Option<u16>,
+    /// Where the receiver's input numbers carry on from: past every number
+    /// its rider has used (before a dropped connection, or by a bot riding
+    /// for it meanwhile), so none is taken for a copy and dropped.
+    pub next_seq: u32,
 }
 
 #[derive(Debug)]

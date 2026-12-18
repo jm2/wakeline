@@ -130,6 +130,13 @@ The server sleeps until the next tick or the next message, so an input is
 relayed the moment it arrives, not at the next tick. The host's own player
 uses `LocalLink`, which goes through the same input path as everyone else.
 
+Ticks come from the host's game clock, which stands still while the host
+has paused the game (a phone hosting it put it in the background, ADR
+0011); clients hold their world still meanwhile. A player whose
+connection drops keeps their rider until the match ends, with a bot riding
+it, and gets it back by showing the token from the host's welcome (ADR
+0012).
+
 ## The wire (`net::link`, `net::tls`, `net::discovery`)
 
 Connections use QUIC (quinn):

@@ -37,6 +37,7 @@ fn run(seed: u64, max_delay: u32, ticks: Tick) -> (u64, Vec<u64>, proto::Stats) 
                 names: vec![String::new(); usize::from(players)],
                 bots: vec![false; usize::from(players)],
                 you: Some(p),
+                next_seq: 0,
             })
         })
         .collect();
@@ -168,6 +169,7 @@ fn a_keyframe_catches_a_newcomer_up() {
         names: vec![],
         bots: vec![],
         you: None,
+        next_seq: 0,
     });
     f.timeline.advance_to(host.tick());
     assert_eq!(f.timeline.world().hash(), host.world().hash());
@@ -205,6 +207,7 @@ fn bots_match(seed: u64, late: u32, mode: Mode) -> (u32, proto::Stats) {
         names: vec![String::new(); usize::from(players)],
         bots: vec![true; usize::from(players)],
         you: Some(me),
+        next_seq: 0,
     });
     let mut bots: Vec<ai::Bot> = (0..me)
         .map(|p| ai::Bot::new(p, ai::Level::ALL[usize::from(p) % 3], seed + u64::from(p)))
