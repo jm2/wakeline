@@ -16,3 +16,4 @@ rewrite history.
 | [0008](0008-discovery.md) | LAN discovery over mDNS |
 | [0009](0009-match-modes.md) | Match modes, trail length and respawns |
 | [0010](0010-touch-controls.md) | Touch controls |
+| [0011](0011-phones-as-hosts.md) | Pausing a game a phone hosts |

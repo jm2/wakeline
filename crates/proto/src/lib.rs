@@ -26,8 +26,8 @@ pub use timeline::{Stats, Timeline, TooOld};
 
 /// Bumped when old and new builds can't understand each other: 1 added the
 /// speed ramp to the ruleset that's sent when a match starts, 2 the match
-/// modes and trail length.
-pub const PROTOCOL_MAJOR: u16 = 2;
+/// modes and trail length, 3 the host's pause.
+pub const PROTOCOL_MAJOR: u16 = 3;
 pub const PROTOCOL_MINOR: u16 = 0;
 /// ALPN token for QUIC connections. It names the transport, not the protocol
 /// version, so a peer on another major still gets through to the handshake
@@ -99,6 +99,10 @@ pub struct Lobby {
     pub starts_in_ms: Option<u32>,
     /// A match is on; new arrivals ride from the next one.
     pub racing: bool,
+    /// The host has paused the game (its app is in a phone's background):
+    /// its clock stands still, so no ticks pass, and inputs are refused
+    /// until it resumes.
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

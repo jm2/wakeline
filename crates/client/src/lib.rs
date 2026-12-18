@@ -36,7 +36,7 @@ use bevy::prelude::*;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
-use bevy::window::WindowResolution;
+use bevy::window::{AppLifecycle, WindowResolution};
 use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use bevy::winit::WinitPlugin;
 
@@ -358,6 +358,7 @@ pub fn run(cli: Launch) {
                 fit_ui,
                 soft_keyboard,
                 multicast_lock,
+                pause_in_background,
                 touch::show,
                 sound::listen,
                 sound::play,
@@ -481,6 +482,20 @@ fn multicast_lock(menu: Res<Menu>, s: Res<Session>, mut lock: Local<Multicast>) 
         }
         (Multicast::Held { .. } | Multicast::Failed, false) => *lock = Multicast::Off,
         _ => {}
+    }
+}
+
+/// A phone stops a game in the background, so a game this app hosts
+/// pauses while it's there, for everyone in it. Bevy gives the app one
+/// more frame after `WillSuspend`, enough to tell the server's thread.
+/// Desktops don't send these.
+fn pause_in_background(mut life: MessageReader<AppLifecycle>, s: Res<Session>) {
+    for e in life.read() {
+        match e {
+            AppLifecycle::WillSuspend | AppLifecycle::Suspended => s.set_paused(true),
+            AppLifecycle::WillResume | AppLifecycle::Running => s.set_paused(false),
+            AppLifecycle::Idle => {}
+        }
     }
 }
 
@@ -701,5 +716,57 @@ mod tests {
         // Holding both doesn't flip it again every frame.
         keys.clear();
         assert!(!alt_enter(&keys));
+    }
+
+    /// A solo race runs on this app's own server, so it pauses when the app
+    /// goes to the background: the world stands still, and the player's
+    /// turns are held back. Back in the foreground, it carries on from
+    /// where it stopped.
+    #[test]
+    fn a_hosted_game_pauses_in_the_background() {
+        use std::time::{Duration, Instant};
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<AppLifecycle>()
+            .insert_resource(Session::start(Options {
+                mode: Mode::Solo { bots: 1 },
+                autoplay: true,
+                ..Options::backdrop(1)
+            }))
+            .add_systems(
+                Update,
+                (session::receive, session::advance, pause_in_background).chain(),
+            );
+        let until = |app: &mut App, what: &str, cond: &dyn Fn(&Session) -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !cond(app.world().resource::<Session>()) {
+                assert!(Instant::now() < end, "timed out: {what}");
+                app.update();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let tick = |s: &Session| s.world().map_or(0, |w| w.tick);
+        until(&mut app, "the race", &|s| tick(s) > 200);
+
+        app.world_mut().write_message(AppLifecycle::WillSuspend);
+        until(&mut app, "the pause", &|s| s.paused());
+        let at = tick(app.world().resource::<Session>());
+        for _ in 0..100 {
+            app.update();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            tick(app.world().resource::<Session>()),
+            at,
+            "time stood still"
+        );
+
+        app.world_mut().write_message(AppLifecycle::Running);
+        until(&mut app, "the resume", &|s| {
+            !s.paused() && tick(s) > at + 100
+        });
+        // Picked up where it stopped, not where it would have got to.
+        let after = tick(app.world().resource::<Session>());
+        assert!(after < at + 400, "caught up the pause: {at} to {after}");
     }
 }

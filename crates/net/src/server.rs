@@ -9,11 +9,14 @@
 //! next message, whichever comes first, so an input is ruled on and relayed
 //! the moment it arrives, not at the next tick. QUIC connections run on a
 //! small tokio runtime, which also answers clock pings directly.
+//!
+//! Ticks follow the [`GameClock`], which stands still while the host has
+//! paused the game ([`ServerHandle::set_paused`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -65,6 +68,51 @@ pub(crate) enum Inbound {
     Gone {
         conn: u64,
     },
+    /// The host pauses or resumes the game.
+    Pause(bool),
+}
+
+/// The game's clock: time since the server started, less the time it has
+/// spent paused. Ticks, countdowns and the clock pings that clients set
+/// theirs by all read it, so a pause stops all of them at once, and play
+/// resumes where it stopped rather than catching up.
+pub(crate) struct GameClock {
+    epoch: Instant,
+    /// Microseconds spent paused so far, and when the current pause began
+    /// (in microseconds since `epoch`).
+    state: Mutex<(u64, Option<u64>)>,
+}
+
+impl GameClock {
+    fn new() -> GameClock {
+        GameClock {
+            epoch: Instant::now(),
+            state: Mutex::new((0, None)),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, (u64, Option<u64>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The game's time, in microseconds.
+    pub(crate) fn now_us(&self) -> u64 {
+        let real = self.epoch.elapsed().as_micros() as u64;
+        let (lost, since) = *self.state();
+        since.unwrap_or(real) - lost
+    }
+
+    /// Stop or restart the clock; false if it already was.
+    fn set_paused(&self, paused: bool) -> bool {
+        let real = self.epoch.elapsed().as_micros() as u64;
+        let mut st = self.state();
+        match (paused, st.1) {
+            (true, None) => st.1 = Some(real),
+            (false, Some(t)) => *st = (st.0 + (real - t), None),
+            _ => return false,
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,7 +176,7 @@ pub struct ServerHandle {
     net_stop: Option<tokio::sync::oneshot::Sender<()>>,
     game: Option<JoinHandle<()>>,
     net: Option<JoinHandle<()>>,
-    epoch: Instant,
+    clock: Arc<GameClock>,
     pub addr: Option<SocketAddr>,
     pub fingerprint: Option<Fingerprint>,
 }
@@ -138,17 +186,17 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
     let (tx, rx) = mpsc::channel();
     let ids = Arc::new(AtomicU64::new(1));
     let stop = Arc::new(AtomicBool::new(false));
-    let epoch = Instant::now();
+    let clock = Arc::new(GameClock::new());
     let (mut addr, mut fingerprint, mut net, mut net_stop) = (None, None, None, None);
     if let Some(bind) = cfg.bind {
         let (qcfg, fp) = tls::server_config()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let (itx, iids) = (tx.clone(), ids.clone());
+        let (itx, iids, iclock) = (tx.clone(), ids.clone(), clock.clone());
         net = Some(
             std::thread::Builder::new()
                 .name("wakeline-net".into())
-                .spawn(move || run_network(bind, qcfg, itx, iids, epoch, stop_rx, ready_tx))
+                .spawn(move || run_network(bind, qcfg, itx, iids, iclock, stop_rx, ready_tx))
                 .map_err(|e| e.to_string())?,
         );
         addr = Some(
@@ -173,10 +221,10 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         }
         _ => None,
     };
-    let s = stop.clone();
+    let (s, gclock) = (stop.clone(), clock.clone());
     let game = std::thread::Builder::new()
         .name("wakeline-game".into())
-        .spawn(move || Game::new(cfg, epoch, advert).run(rx, s))
+        .spawn(move || Game::new(cfg, gclock, advert).run(rx, s))
         .map_err(|e| e.to_string())?;
     Ok(ServerHandle {
         inbound: tx,
@@ -185,7 +233,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         net_stop,
         game: Some(game),
         net,
-        epoch,
+        clock,
         addr,
         fingerprint,
     })
@@ -207,8 +255,15 @@ impl ServerHandle {
             inbound: self.inbound.clone(),
             rx,
             own: tx,
-            epoch: self.epoch,
+            clock: self.clock.clone(),
         }
+    }
+
+    /// Pause or resume the game for everyone, as the host's app does while
+    /// a phone has it in the background: the game's clock stands still, so
+    /// no ticks pass and every countdown waits, and inputs are refused.
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.inbound.send(Inbound::Pause(paused));
     }
 
     /// Where others on the LAN can join this game, best first: the
@@ -251,13 +306,13 @@ pub struct LocalLink {
     inbound: mpsc::Sender<Inbound>,
     rx: mpsc::Receiver<LinkEvent>,
     own: mpsc::Sender<LinkEvent>,
-    epoch: Instant,
+    clock: Arc<GameClock>,
 }
 
 impl Link for LocalLink {
     fn send(&mut self, msg: ClientMsg) {
         if let ClientMsg::Ping { sent_us } = msg {
-            let host_us = self.epoch.elapsed().as_micros() as u64;
+            let host_us = self.clock.now_us();
             let _ = self.own.send(LinkEvent::Pong {
                 sent_us,
                 host_us,
@@ -321,7 +376,9 @@ enum Stage {
 
 struct Game {
     cfg: ServerConfig,
-    epoch: Instant,
+    clock: Arc<GameClock>,
+    /// When the current pause began, in real time.
+    paused_at: Option<Instant>,
     conns: BTreeMap<u64, Conn>,
     stage: Stage,
     advert: Option<discovery::Advert>,
@@ -329,11 +386,12 @@ struct Game {
 }
 
 impl Game {
-    fn new(cfg: ServerConfig, epoch: Instant, advert: Option<discovery::Advert>) -> Game {
+    fn new(cfg: ServerConfig, clock: Arc<GameClock>, advert: Option<discovery::Advert>) -> Game {
         let starts_at = (cfg.humans == 0).then_some(0);
         Game {
             cfg,
-            epoch,
+            clock,
+            paused_at: None,
             conns: BTreeMap::new(),
             stage: Stage::Lobby { starts_at },
             advert,
@@ -346,7 +404,7 @@ impl Game {
     }
 
     fn now_us(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
+        self.clock.now_us()
     }
 
     fn now_tick(&self) -> Tick {
@@ -360,10 +418,15 @@ impl Game {
     fn run(mut self, rx: mpsc::Receiver<Inbound>, stop: Arc<AtomicBool>) {
         let hz = u64::from(self.hz().max(1));
         while !stop.load(Ordering::Relaxed) {
-            // Sleep until the next tick boundary, or a message.
+            // Sleep until the next tick boundary, or a message. While
+            // paused there's no next tick, only messages.
             let us = self.now_us();
             let next = (us * hz / 1_000_000 + 1) * 1_000_000 / hz;
-            let wait = Duration::from_micros(next.saturating_sub(us).max(50));
+            let wait = if self.paused_at.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_micros(next.saturating_sub(us).max(50))
+            };
             match rx.recv_timeout(wait) {
                 Ok(m) => {
                     // Rule on inputs against the present, not where the
@@ -397,6 +460,12 @@ impl Game {
                 ClientMsg::Leave => self.leave(conn),
                 ClientMsg::Hello { .. } | ClientMsg::Ping { .. } => {}
             },
+            Inbound::Pause(p) => {
+                if self.clock.set_paused(p) {
+                    self.paused_at = p.then(Instant::now);
+                    self.broadcast_lobby();
+                }
+            }
         }
     }
 
@@ -480,6 +549,15 @@ impl Game {
             return;
         };
         if s.seq == u32::MAX {
+            return;
+        }
+        // While paused, only inputs that were on their way when the pause
+        // began still count (at the tick it stopped at). Later ones are
+        // refused, so nobody can line up moves while the world stands
+        // still; a client that sends one anyway has its world corrected by
+        // a keyframe.
+        let window = Duration::from_millis(u64::from(self.cfg.window_ms));
+        if self.paused_at.is_some_and(|t| t.elapsed() > window) {
             return;
         }
         self.rule_and_relay(Stamped { player: rider, ..s });
@@ -721,6 +799,7 @@ impl Game {
             seats,
             starts_in_ms,
             racing,
+            paused: self.paused_at.is_some(),
         };
         for c in self.conns.values() {
             c.out.send(Downlink::Msg(ServerMsg::Lobby(lobby.clone())));
@@ -789,7 +868,7 @@ fn run_network(
     qcfg: quinn::ServerConfig,
     inbound: mpsc::Sender<Inbound>,
     ids: Arc<AtomicU64>,
-    epoch: Instant,
+    clock: Arc<GameClock>,
     stop: tokio::sync::oneshot::Receiver<()>,
     ready: mpsc::Sender<Result<SocketAddr, String>>,
 ) {
@@ -820,9 +899,9 @@ fn run_network(
                 inc = endpoint.accept() => {
                     let Some(inc) = inc else { break };
                     let id = ids.fetch_add(1, Ordering::Relaxed);
-                    let tx = inbound.clone();
+                    let (tx, clock) = (inbound.clone(), clock.clone());
                     tokio::spawn(async move {
-                        let _ = serve(inc, id, tx.clone(), epoch).await;
+                        let _ = serve(inc, id, tx.clone(), clock).await;
                         let _ = tx.send(Inbound::Gone { conn: id });
                     });
                 }
@@ -837,7 +916,7 @@ async fn serve(
     inc: quinn::Incoming,
     id: u64,
     inbound: mpsc::Sender<Inbound>,
-    epoch: Instant,
+    clock: Arc<GameClock>,
 ) -> Result<(), String> {
     let conn = inc.await.map_err(|e| e.to_string())?;
     let (mut ctl_send, mut ctl_recv) = conn.accept_bi().await.map_err(|e| e.to_string())?;
@@ -920,7 +999,7 @@ async fn serve(
                 match proto::decode::<ClientMsg>(&d) {
                     // Answered here, at once, for the best clock estimate.
                     Ok(ClientMsg::Ping { sent_us }) => {
-                        let host_us = epoch.elapsed().as_micros() as u64;
+                        let host_us = clock.now_us();
                         let pong = ServerMsg::Pong { sent_us, host_us };
                         let _ = conn.send_datagram(proto::encode(&pong).into());
                     }

@@ -373,6 +373,12 @@ fn just_sped_up(w: &sim::World) -> bool {
 
 /// The centre banner: (big line, small line).
 pub fn banner(s: &Session) -> (String, String) {
+    if s.paused() && matches!(s.status, Status::Lobby | Status::Racing) {
+        return (
+            "Paused".into(),
+            "The host's app is in the background".into(),
+        );
+    }
     match &s.status {
         Status::Connecting => return ("".into(), "Connecting...".into()),
         Status::Closed(why) => return ("Disconnected".into(), why.clone()),

@@ -172,6 +172,9 @@ On Android:
 - Back works as Esc. Text fields bring up the on-screen keyboard; tapping
   the field again finishes it.
 - Phones are always full screen, so Settings has no Fullscreen row.
+- A game the app hosts (solo or LAN) pauses while the app is in the
+  background, for everyone in it (ADR 0011): no time passes, the other
+  riders see why, and their turns are refused until it's back.
 - No gamepads yet.
 - LAN discovery: Android only passes mDNS traffic to an app holding a
   Wi-Fi multicast lock (ADR 0008). The app takes one through JNI while the

@@ -92,6 +92,9 @@ pub struct Session {
     autopilot: Option<ai::Bot>,
     last_ping: u64,
     pings: u32,
+    /// Pongs to pings sent before this (local µs) are ignored: the host's
+    /// clock has jumped since (it resumed after a pause).
+    pings_from: u64,
     last_ask: u64,
     braking: bool,
 }
@@ -136,6 +139,7 @@ impl Session {
             autopilot: None,
             last_ping: 0,
             pings: 0,
+            pings_from: 0,
             last_ask: 0,
             braking: false,
         }
@@ -215,6 +219,19 @@ impl Session {
             || (self.hosting.is_some() && matches!(self.opts.mode, Mode::Host { .. }))
     }
 
+    /// The host has paused the game (its app is in a phone's background).
+    pub fn paused(&self) -> bool {
+        self.lobby.as_ref().is_some_and(|l| l.paused)
+    }
+
+    /// Pause or resume a game this app hosts (solo, LAN or the menu's
+    /// backdrop); a joined one is its host's to pause.
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(h) = &self.hosting {
+            h.set_paused(paused);
+        }
+    }
+
     pub fn you(&self) -> Option<u16> {
         self.follower.as_ref()?.you
     }
@@ -259,8 +276,12 @@ impl Session {
             .map_or("?", String::as_str)
     }
 
-    /// The player's own input: applied now, and sent.
+    /// The player's own input: applied now, and sent. Not while the game is
+    /// paused: the host would refuse it.
     pub fn input(&mut self, input: Input) {
+        if self.paused() {
+            return;
+        }
         if let Input::Brake(b) = input {
             if b == self.braking {
                 return;
@@ -322,7 +343,11 @@ pub fn receive(mut s: ResMut<Session>) {
                 sent_us,
                 host_us,
                 recv_us,
-            } => s.clock.sample(sent_us, host_us, recv_us),
+            } => {
+                if sent_us >= s.pings_from {
+                    s.clock.sample(sent_us, host_us, recv_us);
+                }
+            }
             LinkEvent::Msg(m) => match m {
                 ServerMsg::Welcome { host, tick_hz } => {
                     s.host_name = host;
@@ -334,7 +359,18 @@ pub fn receive(mut s: ResMut<Session>) {
                     }
                 }
                 ServerMsg::Refused { reason } => s.status = Status::Closed(reason),
-                ServerMsg::Lobby(l) => s.lobby = Some(l),
+                ServerMsg::Lobby(l) => {
+                    let resumed = s.lobby.as_ref().is_some_and(|o| o.paused) && !l.paused;
+                    s.lobby = Some(l);
+                    if resumed {
+                        // The host's clock stood still while ours didn't:
+                        // set ours again from fresh pings.
+                        s.clock.reset();
+                        s.pings = 0;
+                        s.last_ping = 0;
+                        s.pings_from = now + 1;
+                    }
+                }
                 ServerMsg::Sync(sync) => {
                     // A keyframe or a new match: either way, keep numbering
                     // inputs past every one already sent, so none is taken
@@ -380,9 +416,14 @@ pub fn receive(mut s: ResMut<Session>) {
     }
 }
 
-/// Run the match to the host's present; collect what happened.
+/// Run the match to the host's present; collect what happened. While the
+/// host has paused the game, the world stands still where it is.
 pub fn advance(mut s: ResMut<Session>) {
     let s = &mut *s;
+    if s.paused() {
+        s.events.clear();
+        return;
+    }
     let now = net::clock_us();
     if let Some(bot) = s.autopilot.as_mut()
         && let Some(f) = s.follower.as_mut()

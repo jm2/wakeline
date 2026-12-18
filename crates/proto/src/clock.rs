@@ -59,6 +59,13 @@ impl Clock {
         });
     }
 
+    /// Forget every sample: the host's clock has jumped (it resumed after
+    /// a pause), so start again from the next round trip.
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.offset = None;
+    }
+
     pub fn ready(&self) -> bool {
         self.offset.is_some()
     }
