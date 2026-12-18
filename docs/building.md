@@ -128,12 +128,18 @@ Still open for the owner:
 scripts/build-android.sh      # dist/wakeline-VERSION-android.apk, for every Android device
 scripts/build-android.sh --abi x86_64 --profile release   # quicker, for an emulator
 adb install -r dist/wakeline-VERSION-android.apk
+BUNDLETOOL=~/bundletool-all-1.18.3.jar scripts/build-android.sh --bundle   # dist/wakeline-VERSION-android.aab, for Google Play
 ```
 
-It needs the Android SDK with build-tools and a platform, the NDK (both
-from Android Studio's SDK Manager or `sdkmanager`), a JDK, and cargo-about.
+It needs the Android SDK with build-tools and a platform, the NDK r28 or
+newer (both from Android Studio's SDK Manager or `sdkmanager`), and a JDK.
 The script uses `$ANDROID_HOME` if that folder exists, otherwise
-`~/Android/Sdk`, and the newest NDK, build-tools and platform in it.
+`~/Android/Sdk`, and the newest NDK, build-tools and platform in it
+(skipping previews such as `android-38.0-beta1`); the app targets that
+platform's API level. Like the desktop archives, the app carries LICENSE
+and THIRD-PARTY-LICENSES.txt (in its assets), so it needs cargo-about too;
+without it, only a `--profile release` test build goes ahead, with a
+warning.
 
 The game is the native library `libwakeline.so` (`crates/android`), run
 by Android's NativeActivity. With no Java code in the app, the script puts
@@ -167,11 +173,13 @@ On Android:
   the field again finishes it.
 - Phones are always full screen, so Settings has no Fullscreen row.
 - No gamepads yet.
-- LAN discovery isn't expected to work yet. Android only passes mDNS
-  traffic to an app holding a Wi-Fi multicast lock (ADR 0008), and taking
-  one needs Java (JNI). Joining by address should work, as it does in
-  nodewright, and so should hosting on a phone for players who type its
-  address; neither has been tried with Wakeline yet.
+- LAN discovery: Android only passes mDNS traffic to an app holding a
+  Wi-Fi multicast lock (ADR 0008). The app takes one through JNI while the
+  Join page looks for games or a game it hosts on the LAN is open, and
+  lets it go after, since it costs battery. This is untested: the lock
+  code builds for Android (and passes clippy there) but hasn't run on a
+  device. Joining and hosting by address should work, as they do in
+  nodewright; neither has been tried with Wakeline yet.
 
 **Built, not yet run.** The APK builds on Linux (NDK 30, build-tools 37,
 the API 36 platform) in about 13 minutes per ABI on a 4-core machine, and
@@ -190,9 +198,48 @@ Release builds take `WAKELINE_KEYSTORE`, `WAKELINE_KEYSTORE_PASS` and
   needs keeping safe (or Google Play's app signing holding it).
 - **The package name.** `org.wakeline.wakeline` is a placeholder, like
   the macOS bundle identifier; it can't change once the app is published.
-- **Google Play** isn't planned yet. It would want an Android App Bundle
-  (`.aab`), which Play splits per device, rather than the fat APK;
-  bundletool can make one without Gradle.
+
+### Google Play
+
+Not planned yet, but ready: Google Play takes an Android App Bundle
+(`.aab`) rather than an APK, and makes the APKs for each device from it.
+`--bundle` builds one in place of the APK. It needs
+[bundletool](https://github.com/google/bundletool/releases): set
+`BUNDLETOOL` to the path of its `bundletool-all-VERSION.jar`, or have a
+`bundletool` command on the path (Homebrew has one). The script links the
+manifest and resources with aapt2's `--proto-format`, lays them out as the
+bundle's one module (`base`) with the native libraries and assets, and signs
+the bundle with jarsigner from the JDK, with the same key as the APK.
+
+Play wants the bundle signed with an *upload key*, and signs the APKs it
+serves with an app signing key that it holds (Play App Signing), so a lost
+upload key can be replaced. Keep the debug key for local tests only; the
+script warns when it signs a bundle with it.
+
+Phones with 16 KB memory pages (Android 15 and later) can only load native
+code linked for them, and Play requires that of apps targeting Android 15
+or later. NDK r28 and later link that way by default, and the script warns
+if a library isn't (`llvm-readelf -lW libwakeline.so` shows `0x4000`
+alignment on each LOAD segment). The APK stores `libwakeline.so`
+compressed, and Android unpacks it on install (`extractNativeLibs`); in the
+APKs that Play makes from a bundle, bundletool stores it uncompressed and
+aligned to 16 KB, so it loads straight from the APK.
+
+To try a bundle on a device or emulator, have bundletool make the APKs and
+install the ones the device needs:
+
+```sh
+java -jar $BUNDLETOOL build-apks --bundle dist/wakeline-VERSION-android.aab --output target/android/wakeline.apks \
+    --ks target/android/debug.keystore --ks-pass pass:android --ks-key-alias androiddebugkey
+java -jar $BUNDLETOOL install-apks --apks target/android/wakeline.apks
+```
+
+**Tested** (bundletool 1.18.3, build-tools 37.0.0, NDK 30, platform
+android-36): the bundle builds and passes `bundletool validate`; `jarsigner
+-verify` accepts it; bundletool makes split APKs for arm64 and x86_64 and a
+universal APK from it, and estimates a download of about 34 MB on an arm64
+phone (36 MB on x86_64) for a `dist` build. **Not tested yet:** installing
+those APKs on a device, and an upload to the Play Console.
 
 ## Icons
 
@@ -208,6 +255,23 @@ and re-rendering unchanged sources gives the same bytes.
 
 ## Continuous builds
 
-None yet. The Linux, Windows and Android builds can come from one Linux job
-(`scripts/package.sh`, `scripts/build-android.sh`), and the macOS one from a
-macOS job running `scripts/bundle-macos.sh`.
+A GitHub Actions workflow (`.github/workflows/ci.yml`, as in nodewright,
+added to the repository separately) runs on every push and pull request:
+
+- **Linux:** `cargo fmt --check`, clippy with warnings as errors, and
+  `cargo test`.
+- **Licences:** cargo-deny (`deny.toml`) checks that every dependency's
+  licence is on the same list as `packaging/about.toml` and that every crate
+  comes from crates.io. A second, non-blocking job reports security
+  advisories.
+- **Windows:** a `cargo check` of both binaries against the MinGW target.
+- **Android:** `scripts/build-android.sh --profile release` with the
+  runner's newest NDK: the fat APK for phones (arm64) and x86_64 emulators,
+  kept as the run's `wakeline-android` download, signed with a throwaway
+  debug key: each run's key differs, so uninstall the previous one before
+  installing the next.
+
+All but the Android job have been run locally with the same commands (and
+cargo-deny 0.22.3); the workflow itself first runs once it's added. Not in
+CI yet: release archives (`scripts/package.sh`) and the macOS bundle, which
+needs a macOS runner (`scripts/bundle-macos.sh`).

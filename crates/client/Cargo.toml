@@ -19,6 +19,12 @@ ai = { path = "../ai" }
 proto = { path = "../proto" }
 net = { path = "../net" }
 
+# Android's Wi-Fi multicast lock, for LAN discovery (android.rs). The same
+# versions android-activity already brings in.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk-context = "0.1"
+
 # Windows only: the .exe's icon and version details (build.rs).
 [build-dependencies]
 embed-resource = "3"

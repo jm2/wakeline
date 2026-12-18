@@ -187,6 +187,11 @@ impl Menu {
         self.editing
     }
 
+    /// The Join page is looking for games on the LAN.
+    pub fn browsing(&self) -> bool {
+        self.browser.is_some()
+    }
+
     pub fn open(&mut self, page: Page) {
         self.page = Some(page);
         self.focus = 0;

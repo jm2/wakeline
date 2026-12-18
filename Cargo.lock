@@ -2267,6 +2267,8 @@ dependencies = [
  "ai",
  "bevy",
  "embed-resource",
+ "jni 0.22.4",
+ "ndk-context",
  "net",
  "proto",
  "sim",

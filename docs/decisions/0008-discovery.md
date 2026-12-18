@@ -27,6 +27,15 @@ AirPlay and Chromecast are found, and most networks let it through.
   it in place makes some daemons list the game twice. It is also withdrawn
   when the host stops.
 
+## Implementation notes (2026-12-18)
+
+- Android: the client takes the Wi-Fi multicast lock through JNI
+  (`WifiManager.createMulticastLock`, crates/client/src/android.rs, as in
+  nodewright), not `NsdManager`, so desktop and Android share the
+  `mdns-sd` code. It's held only while the Join page (or `--find`) is
+  browsing or a game hosted on the LAN is open, as Android advises, since
+  it keeps the Wi-Fi radio from filtering multicast.
+
 ## Consequences
 
 - No addresses or ports to type on a normal home or office LAN.

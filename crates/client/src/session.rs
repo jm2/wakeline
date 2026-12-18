@@ -207,6 +207,14 @@ impl Session {
         s
     }
 
+    /// This session uses LAN discovery: it's looking for a game (`--find`)
+    /// or hosting one others can find. (Solo races and the menu's backdrop
+    /// run a server too, but not on the LAN.)
+    pub fn on_lan(&self) -> bool {
+        self.browser.is_some()
+            || (self.hosting.is_some() && matches!(self.opts.mode, Mode::Host { .. }))
+    }
+
     pub fn you(&self) -> Option<u16> {
         self.follower.as_ref()?.you
     }

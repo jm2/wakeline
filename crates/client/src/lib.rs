@@ -7,6 +7,8 @@
 //! between the last two ticks. Nothing waits for the frame rate: the sim
 //! runs at 1000 ticks a second whatever the screen does.
 
+#[cfg(target_os = "android")]
+mod android;
 mod camera;
 mod hud;
 mod input;
@@ -355,6 +357,7 @@ pub fn run(cli: Launch) {
                 apply_settings,
                 fit_ui,
                 soft_keyboard,
+                multicast_lock,
                 touch::show,
                 sound::listen,
                 sound::play,
@@ -433,6 +436,52 @@ fn safe_insets(w: &Window) -> Option<[f32; 4]> {
 #[cfg(not(target_os = "android"))]
 fn safe_insets(_: &Window) -> Option<[f32; 4]> {
     None
+}
+
+/// Whether this app holds the platform's multicast lock: Android drops
+/// multicast on Wi-Fi unless an app holds one, and mDNS is multicast
+/// (ADR 0008). Elsewhere the lock is nothing.
+#[derive(Default)]
+enum Multicast {
+    #[default]
+    Off,
+    /// Never read: dropping it lets the lock go.
+    Held { _lock: MulticastLock },
+    /// Asked for and refused; not asked again until it's no longer wanted.
+    Failed,
+}
+
+#[cfg(target_os = "android")]
+use android::MulticastLock;
+
+#[cfg(not(target_os = "android"))]
+struct MulticastLock;
+
+#[cfg(not(target_os = "android"))]
+impl MulticastLock {
+    fn acquire() -> Result<MulticastLock, String> {
+        Ok(MulticastLock)
+    }
+}
+
+/// Hold the multicast lock while the Join page or `--find` looks for
+/// games, or a game hosted here advertises itself, and only then: it costs
+/// a phone battery.
+fn multicast_lock(menu: Res<Menu>, s: Res<Session>, mut lock: Local<Multicast>) {
+    let want = menu.browsing() || s.on_lan();
+    match (&*lock, want) {
+        (Multicast::Off, true) => {
+            *lock = match MulticastLock::acquire() {
+                Ok(l) => Multicast::Held { _lock: l },
+                Err(e) => {
+                    warn!("No Wi-Fi multicast lock, so LAN discovery may not work: {e}");
+                    Multicast::Failed
+                }
+            }
+        }
+        (Multicast::Held { .. } | Multicast::Failed, false) => *lock = Multicast::Off,
+        _ => {}
+    }
 }
 
 /// Android's Back button (or back gesture) does what Esc does.
