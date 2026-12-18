@@ -21,6 +21,9 @@ pub struct HudRoot;
 pub struct Standings;
 #[derive(Component)]
 pub struct Heading;
+/// The centre banner's box, kept clear of the standings on a phone.
+#[derive(Component)]
+pub struct BannerBox;
 #[derive(Component)]
 pub struct Row(usize);
 #[derive(Component)]
@@ -54,10 +57,13 @@ const EDGE: Color = Color::srgba(0.30, 0.38, 0.58, 0.55);
 const ROWS: usize = 16;
 const BAR_W: f32 = 220.0;
 
+/// The gauges' panel, centred at the bottom.
+const GAUGES_W: f32 = 380.0;
+
 // Two short lines, so they stay clear of the gauges on a 1280-wide screen.
 const CONTROLS: &str = "Left/Right or A/D turn    Down/Space brake\nC camera    Esc menu";
-const TOUCH_CONTROLS: &str =
-    "Tap a side to turn    Hold the gauges to brake\nPause button or Back: menu";
+// Narrower still on a phone, where the gauges say how to brake.
+const TOUCH_CONTROLS: &str = "Tap a side to turn\nPause or Back: menu";
 
 fn font(size: f32) -> TextFont {
     TextFont {
@@ -153,19 +159,22 @@ pub fn setup(mut commands: Commands, cam: Res<UiCamera>) {
             });
 
             // The centre banner.
-            root.spawn(Node {
-                position_type: PositionType::Absolute,
-                top: percent(24),
-                width: percent(100),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                row_gap: px(6),
-                ..default()
-            })
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: percent(24),
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: px(6),
+                    ..default()
+                },
+                BannerBox,
+            ))
             .with_children(|c| {
                 c.spawn((
                     Text::new(""),
-                    font(64.0),
+                    font(if crate::touch_ui() { 48.0 } else { 64.0 }),
                     TextColor(palette::ICE),
                     TextShadow {
                         offset: Vec2::new(0.0, 3.0),
@@ -189,8 +198,8 @@ pub fn setup(mut commands: Commands, cam: Res<UiCamera>) {
                     position_type: PositionType::Absolute,
                     bottom: px(14),
                     left: percent(50),
-                    margin: UiRect::left(px(-190)),
-                    width: px(380),
+                    margin: UiRect::left(px(-GAUGES_W / 2.0)),
+                    width: px(GAUGES_W),
                     flex_direction: FlexDirection::Column,
                     row_gap: px(5),
                     padding: UiRect::axes(px(16), px(10)),
@@ -276,6 +285,46 @@ pub fn setup(mut commands: Commands, cam: Res<UiCamera>) {
                 Stats,
             ));
         });
+}
+
+/// On a phone the screen is too narrow for the banner to span it: it
+/// centres between the standings and the pause button instead, and wraps
+/// there. The standings grow with long names, so it measures them. The
+/// frame rate and controls wrap short of the gauges.
+#[allow(clippy::type_complexity)]
+pub fn fit_phone_hud(
+    root: Query<&ComputedNode, With<HudRoot>>,
+    standings: Query<&ComputedNode, With<Standings>>,
+    mut nodes: ParamSet<(
+        Query<&mut Node, With<BannerBox>>,
+        Query<&mut Node, With<Stats>>,
+    )>,
+) {
+    if !crate::touch_ui() {
+        return;
+    }
+    let logical = |n: &ComputedNode| n.size() * n.inverse_scale_factor();
+    if let Ok(panel) = standings.single() {
+        // The panel sits 14 in from the left; the pause button takes 92 at
+        // the right.
+        let left = (14.0 + logical(panel).x + 12.0).round();
+        let want = UiRect::new(px(left), px(96), px(0), px(0));
+        for mut node in &mut nodes.p0() {
+            if node.padding != want {
+                node.padding = want;
+            }
+        }
+    }
+    if let Ok(screen) = root.single() {
+        // Half the screen, less half the gauges, the margin and a gap.
+        let room = (logical(screen).x / 2.0 - GAUGES_W / 2.0 - 14.0 - 10.0).max(120.0);
+        let want = px(room.round());
+        for mut node in &mut nodes.p1() {
+            if node.max_width != want {
+                node.max_width = want;
+            }
+        }
+    }
 }
 
 /// The HUD shows in a match, not over the menu's backdrop.
@@ -695,20 +744,23 @@ pub fn update(
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
+    // A phone gives each figure a line of its own: there's no room
+    // beside the gauges for them side by side.
+    let sep = if touch.in_use() { "\n" } else { "    " };
     let mut line = format!("{fps:.0} fps");
     if s.hosting.is_none()
         && let Some(rtt) = s.clock.rtt_us()
     {
-        line.push_str(&format!("    ping {:.1} ms", rtt as f32 / 1000.0));
+        line.push_str(&format!("{sep}ping {:.1} ms", rtt as f32 / 1000.0));
     }
     if let Some(f) = s.follower.as_ref() {
         let hz = f.timeline.world().rules.tick_hz.max(1);
         line.push_str(&format!(
-            "    rollback {} ms",
+            "{sep}rollback {} ms",
             f.timeline.stats.last * 1000 / hz
         ));
         if f.desyncs > 0 {
-            line.push_str(&format!("    {} desyncs", f.desyncs));
+            line.push_str(&format!("{sep}{} desyncs", f.desyncs));
         }
     }
     line.push('\n');

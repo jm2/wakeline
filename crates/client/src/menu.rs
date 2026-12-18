@@ -20,6 +20,7 @@ use crate::session::{self, Mode, Options, Session, Status};
 use crate::settings::{
     self, ARENAS, KILLS, MINUTES, NAME_MAX, POINTS_ROUNDS, Pacing, ROUNDS, Settings, TRAILS,
 };
+use crate::{TOUCH_TARGET, touch_ui};
 use sim::Mode as Game;
 
 /// Which screen the app is on.
@@ -271,7 +272,7 @@ fn items(page: Page, m: &Menu, game: Game) -> Vec<Item> {
             .chain([Address, JoinAddress, Back])
             .collect(),
         // Phones are always full screen.
-        Page::Settings if TOUCH => vec![
+        Page::Settings if touch_ui() => vec![
             Name, Volume, Camera, Bloom, Shadows, Pacing, Pipelined, Back,
         ],
         Page::Settings => vec![
@@ -324,14 +325,30 @@ fn label(item: Item, m: &Menu) -> String {
     }
 }
 
+/// A phone hosting a game (or racing alone) runs the whole simulation and
+/// every bot, so past this many riders it may struggle. It's where the
+/// settings warn, not a limit.
+pub const PHONE_RIDERS: usize = 8;
+
+/// The warning for a match set up past what suits a phone, if it is.
+fn heavy_for_a_phone(page: Page, s: &Settings) -> Option<String> {
+    let riders = match page {
+        Page::Race => 1 + s.bots,
+        Page::Host => s.humans + s.host_bots,
+        _ => return None,
+    };
+    (riders > PHONE_RIDERS)
+        .then(|| format!("A phone may run slowly with more than {PHONE_RIDERS} riders."))
+}
+
 // Touch screens get their own wording for the controls.
-const TOUCH: bool = cfg!(target_os = "android");
-const KEYS_HINT: &str = if TOUCH {
-    "Tap to choose    < > change    Back: back"
-} else {
-    "Up/Down choose    Left/Right change    Enter select    Esc back"
-};
-const DONE_TYPING: &str = if TOUCH { "tap it again" } else { "press Enter" };
+fn done_typing() -> &'static str {
+    if touch_ui() {
+        "tap it again"
+    } else {
+        "press Enter"
+    }
+}
 
 fn rounds_text(r: u16) -> String {
     if r == 0 {
@@ -446,13 +463,13 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
         Trail => "How much of each trail stands. Shorter trails fall away behind riders and leave more open floor. Whole keeps every wall until its rider is out.".into(),
         Humans => "Seats for people, yours included. The match starts when they're all taken.".into(),
         HostBots => "Extra seats ridden by bots.".into(),
-        Name if m.editing => format!("Type your name, then {DONE_TYPING}."),
+        Name if m.editing => format!("Type your name, then {}.", done_typing()),
         Name => format!(
             "Shown to the other riders. {} it to change it.",
-            if TOUCH { "Tap" } else { "Select" }
+            if touch_ui() { "Tap" } else { "Select" }
         ),
         Volume => "How loud the game's sounds are.".into(),
-        Camera if TOUCH => "Chase rides low behind you, High chase sees more of the field, Overhead looks straight down.".into(),
+        Camera if touch_ui() => "Chase rides low behind you, High chase sees more of the field, Overhead looks straight down.".into(),
         Camera => "Chase rides low behind you, High chase sees more of the field, Overhead looks straight down. C changes it while you ride.".into(),
         Bloom => "The glow around walls and lights. Turn it off for speed.".into(),
         Shadows => "Shadows from the key light. Turn them off for speed on older hardware.".into(),
@@ -464,7 +481,7 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
         .into(),
         Fullscreen => "Borderless fullscreen on the current display. Alt+Enter switches it at any time.".into(),
         Pipelined => "Draws one frame while working out the next: more frames per second, one frame more latency. Takes effect when Wakeline next starts.".into(),
-        Address if m.editing => format!("Type the host's address, then {DONE_TYPING}."),
+        Address if m.editing => format!("Type the host's address, then {}.", done_typing()),
         Address => format!(
             "The host's address, like 192.168.1.20. Port {} is assumed if you leave it out.",
             net::DEFAULT_PORT
@@ -575,15 +592,63 @@ pub fn build(
     commands.entity(root).despawn_children();
     let Some(page) = menu.page else { return };
 
-    // Long pages (a match's setup) pack their rows closer, to fit a
-    // small window.
-    let compact = menu.items.len() > 8;
+    let touch = touch_ui();
+    // On a touch screen a sub-page's Back sits beside its heading, and a
+    // long page puts its rows in two columns: a landscape phone has width
+    // to spare, not height.
+    let header_back = touch && !page.overlay() && page != Page::Main;
+    let listed: Vec<(usize, Item)> = menu
+        .items
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, item)| !(header_back && item == Item::Back))
+        .collect();
+    let columns = if touch && !page.overlay() && listed.len() > TOUCH_COLUMN {
+        2
+    } else {
+        1
+    };
+    // Long pages (a match's setup) pack their rows closer on a desktop,
+    // to fit a small window.
+    let style = if touch {
+        RowStyle::touch(columns)
+    } else {
+        RowStyle::desktop(menu.items.len() > 8)
+    };
     let rows = |p: &mut ChildSpawnerCommands| {
-        for (i, &item) in menu.items.iter().enumerate() {
-            spawn_row(p, i, item, compact);
+        for &(i, item) in &listed {
+            spawn_row(p, i, item, style);
         }
     };
     if page.overlay() {
+        let panel = (
+            Node {
+                width: px(500),
+                padding: UiRect::all(px(if touch { 20.0 } else { 28.0 })),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(12)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(if touch { 0.0 } else { 4.0 }),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(EDGE),
+            Hovered::default(),
+        );
+        let fill = |p: &mut ChildSpawnerCommands| {
+            p.spawn((
+                Text::new(page.heading()),
+                font(28.0),
+                TextColor(palette::TEXT),
+                Node {
+                    margin: UiRect::bottom(px(14)),
+                    ..default()
+                },
+            ));
+            rows(p);
+            help_texts(p, 460.0);
+        };
         commands.entity(root).with_children(|r| {
             r.spawn((
                 Node {
@@ -594,124 +659,128 @@ pub fn build(
                 },
                 BackgroundColor(palette::BG.with_alpha(0.55)),
             ));
-            r.spawn((
-                Node {
+            if touch {
+                // Centred: a phone has little height to spare.
+                r.spawn(Node {
                     position_type: PositionType::Absolute,
-                    left: percent(50),
-                    top: percent(24),
-                    margin: UiRect::left(px(-250)),
-                    width: px(500),
-                    padding: UiRect::all(px(28)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(12)),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(4),
+                    width: percent(100),
+                    height: percent(100),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
                     ..default()
-                },
-                BackgroundColor(PANEL),
-                BorderColor::all(EDGE),
-                Hovered::default(),
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Text::new(page.heading()),
-                    font(28.0),
-                    TextColor(palette::TEXT),
-                    Node {
-                        margin: UiRect::bottom(px(14)),
-                        ..default()
-                    },
-                ));
-                rows(p);
-                help_texts(p);
-            });
+                })
+                .with_children(|c| {
+                    c.spawn(panel).with_children(fill);
+                });
+            } else {
+                let (mut node, colour, border, hovered) = panel;
+                node.position_type = PositionType::Absolute;
+                node.left = percent(50);
+                node.top = percent(24);
+                node.margin = UiRect::left(px(-250));
+                r.spawn((node, colour, border, hovered)).with_children(fill);
+            }
         });
         return;
     }
 
+    // The rows' width, for the help under them.
+    let span = style.width * columns as f32 + COLUMN_GAP * (columns - 1) as f32;
     commands.entity(root).with_children(|r| {
-        // A shade over the left of the arena so the menu reads.
+        // A shade over the left of the arena so the menu reads; all the way
+        // across when the rows are.
         r.spawn((
             Node {
                 position_type: PositionType::Absolute,
-                width: percent(64),
+                width: percent(if columns == 2 { 100 } else { 64 }),
                 height: percent(100),
                 ..default()
             },
-            BackgroundGradient::from(LinearGradient::to_right(vec![
-                ColorStop::percent(SHADE, 0.0),
-                ColorStop::percent(SHADE.with_alpha(0.82), 50.0),
-                ColorStop::percent(SHADE.with_alpha(0.0), 100.0),
-            ])),
+            BackgroundGradient::from(LinearGradient::to_right(if columns == 2 {
+                vec![
+                    ColorStop::percent(SHADE, 0.0),
+                    ColorStop::percent(SHADE.with_alpha(0.85), 70.0),
+                    ColorStop::percent(SHADE.with_alpha(0.6), 100.0),
+                ]
+            } else {
+                vec![
+                    ColorStop::percent(SHADE, 0.0),
+                    ColorStop::percent(SHADE.with_alpha(0.82), 50.0),
+                    ColorStop::percent(SHADE.with_alpha(0.0), 100.0),
+                ]
+            })),
             Pickable::IGNORE,
         ));
         r.spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: percent(7),
+                left: if touch { px(28) } else { percent(7) },
                 height: percent(100),
-                width: px(500),
+                width: if touch { auto() } else { px(500) },
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
                 // Centred above the footer.
-                padding: UiRect::bottom(px(40)),
+                padding: UiRect::bottom(px(if touch { 0.0 } else { 40.0 })),
                 ..default()
             },
             Pickable::IGNORE,
         ))
         .with_children(|c| {
-            c.spawn((
-                Text::new("OPEN-SOURCE ARENA RACING"),
-                font(13.0),
-                TextColor(ACCENT.with_alpha(0.65)),
-            ));
-            c.spawn((
-                Text::new("WAKELINE"),
-                font(if page == Page::Main { 72.0 } else { 48.0 }),
-                TextColor(ACCENT),
-                TextShadow {
-                    offset: Vec2::new(0.0, 3.0),
-                    color: Color::srgba(0.2, 0.45, 1.0, 0.55),
-                },
-            ));
-            // A lit diamond and a line trailing from it: a rider and its wall.
-            c.spawn(Node {
-                align_items: AlignItems::Center,
-                margin: UiRect::vertical(px(8)),
-                ..default()
-            })
-            .with_children(|w| {
-                w.spawn((
-                    Node {
-                        width: px(380),
-                        height: px(2),
-                        ..default()
-                    },
-                    BackgroundGradient::from(LinearGradient::to_right(vec![
-                        ColorStop::percent(ACCENT.with_alpha(0.0), 0.0),
-                        ColorStop::percent(ACCENT.with_alpha(0.9), 100.0),
-                    ])),
-                ));
-                w.spawn((
-                    Node {
-                        width: px(11),
-                        height: px(11),
-                        ..default()
-                    },
-                    UiTransform::from_rotation(Rot2::degrees(45.0)),
-                    BackgroundColor(ACCENT),
-                ));
-            });
-            if page == Page::Main {
+            // The title, in full on a desktop. A phone shows it smaller, on
+            // the main page only, to leave room for the rows.
+            if !touch {
                 c.spawn((
-                    Text::new("Draw the line. Make them cross it."),
-                    font(18.0),
-                    TextColor(palette::MUTED),
-                    Node {
-                        margin: UiRect::bottom(px(30)),
-                        ..default()
+                    Text::new("OPEN-SOURCE ARENA RACING"),
+                    font(13.0),
+                    TextColor(ACCENT.with_alpha(0.65)),
+                ));
+            }
+            if !touch || page == Page::Main {
+                c.spawn((
+                    Text::new("WAKELINE"),
+                    font(match (page == Page::Main, touch) {
+                        (true, false) => 72.0,
+                        (false, _) => 48.0,
+                        (true, true) => 44.0,
+                    }),
+                    TextColor(ACCENT),
+                    TextShadow {
+                        offset: Vec2::new(0.0, 3.0),
+                        color: Color::srgba(0.2, 0.45, 1.0, 0.55),
                     },
                 ));
+                title_wire(c);
+            }
+            if page == Page::Main {
+                if !touch {
+                    c.spawn((
+                        Text::new("Draw the line. Make them cross it."),
+                        font(18.0),
+                        TextColor(palette::MUTED),
+                        Node {
+                            margin: UiRect::bottom(px(30)),
+                            ..default()
+                        },
+                    ));
+                }
+            } else if header_back {
+                // Back, then the page's heading, on one line.
+                c.spawn(Node {
+                    align_items: AlignItems::Center,
+                    column_gap: px(12),
+                    margin: UiRect::bottom(px(8)),
+                    ..default()
+                })
+                .with_children(|h| {
+                    if let Some(i) = menu.items.iter().position(|&i| i == Item::Back) {
+                        spawn_back(h, i);
+                    }
+                    h.spawn((
+                        Text::new(page.heading()),
+                        font(24.0),
+                        TextColor(palette::TEXT),
+                    ));
+                });
             } else {
                 c.spawn((
                     Text::new(page.heading()),
@@ -723,17 +792,77 @@ pub fn build(
                     },
                 ));
             }
-            c.spawn((
+            let column = Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: px(if touch {
+                    0
+                } else if style.height < 40.0 {
+                    2
+                } else {
+                    4
+                }),
+                ..default()
+            };
+            if columns == 2 {
+                // Down the first column, then the second.
+                let split = listed.len().div_ceil(2);
+                c.spawn((
+                    Node {
+                        column_gap: px(COLUMN_GAP),
+                        align_items: AlignItems::Start,
+                        ..default()
+                    },
+                    Hovered::default(),
+                ))
+                .with_children(|cols| {
+                    for half in [&listed[..split], &listed[split..]] {
+                        cols.spawn(column.clone()).with_children(|p| {
+                            for &(i, item) in half {
+                                spawn_row(p, i, item, style);
+                            }
+                        });
+                    }
+                });
+                help_texts(c, span);
+            } else {
+                c.spawn((column, Hovered::default())).with_children(rows);
+                if !touch {
+                    help_texts(c, span);
+                }
+            }
+        });
+        if touch && columns == 1 {
+            // The help beside the rows, where a landscape phone has width to
+            // spare, on a shade from the right edge so it reads over the
+            // arena.
+            r.spawn((
                 Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(if compact { 2 } else { 4 }),
+                    position_type: PositionType::Absolute,
+                    right: px(0),
+                    width: percent(42),
+                    height: percent(100),
                     ..default()
                 },
-                Hovered::default(),
+                BackgroundGradient::from(LinearGradient::to_left(vec![
+                    ColorStop::percent(SHADE.with_alpha(0.9), 0.0),
+                    ColorStop::percent(SHADE.with_alpha(0.75), 60.0),
+                    ColorStop::percent(SHADE.with_alpha(0.0), 100.0),
+                ])),
+                Pickable::IGNORE,
+            ));
+            r.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(24),
+                    top: px(56),
+                    width: px(220),
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+                Pickable::IGNORE,
             ))
-            .with_children(rows);
-            help_texts(c);
-        });
+            .with_children(|c| help_texts(c, 220.0));
+        }
         r.spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -748,6 +877,8 @@ pub fn build(
             ])),
             Pickable::IGNORE,
         ));
+        // The version, and on a desktop the keys. A phone shows only the
+        // version, at the right, clear of the rows.
         r.spawn((
             Text::new(format!(
                 "v{}    Free software: GPL 3.0 or later",
@@ -757,57 +888,183 @@ pub fn build(
             TextColor(palette::MUTED),
             Node {
                 position_type: PositionType::Absolute,
-                left: percent(7),
-                bottom: px(16),
+                left: if touch { auto() } else { percent(7) },
+                right: if touch { px(24) } else { auto() },
+                bottom: px(if touch { 8.0 } else { 16.0 }),
                 ..default()
             },
         ));
-        r.spawn((
-            Text::new(KEYS_HINT),
-            font(12.0),
-            TextColor(palette::MUTED),
+        if !touch {
+            r.spawn((
+                Text::new("Up/Down choose    Left/Right change    Enter select    Esc back"),
+                font(12.0),
+                TextColor(palette::MUTED),
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(24),
+                    bottom: px(16),
+                    ..default()
+                },
+            ));
+        }
+    });
+}
+
+/// Rows a touch screen's page shows in one column; more go in two.
+const TOUCH_COLUMN: usize = 5;
+/// Between the two columns.
+const COLUMN_GAP: f32 = 12.0;
+
+/// A lit diamond and a line trailing from it: a rider and its wall.
+fn title_wire(c: &mut ChildSpawnerCommands) {
+    c.spawn(Node {
+        align_items: AlignItems::Center,
+        margin: UiRect::vertical(px(8)),
+        ..default()
+    })
+    .with_children(|w| {
+        w.spawn((
             Node {
-                position_type: PositionType::Absolute,
-                right: px(24),
-                bottom: px(16),
+                width: px(380),
+                height: px(2),
                 ..default()
             },
+            BackgroundGradient::from(LinearGradient::to_right(vec![
+                ColorStop::percent(ACCENT.with_alpha(0.0), 0.0),
+                ColorStop::percent(ACCENT.with_alpha(0.9), 100.0),
+            ])),
+        ));
+        w.spawn((
+            Node {
+                width: px(11),
+                height: px(11),
+                ..default()
+            },
+            UiTransform::from_rotation(Rot2::degrees(45.0)),
+            BackgroundColor(ACCENT),
         ));
     });
 }
 
-fn help_texts(p: &mut ChildSpawnerCommands) {
+/// The help for the focused row, then any problem or warning in its own
+/// colour. They're one block of text, so a note can't land on top of help
+/// that wraps further than it was first measured to. (The minimum height
+/// keeps it from collapsing while it's empty: it isn't laid out again when
+/// it fills.)
+fn help_texts(p: &mut ChildSpawnerCommands, width: f32) {
     p.spawn((
         Text::new(""),
         font(15.0),
         TextColor(palette::MUTED),
         Node {
-            margin: UiRect::top(px(18)),
+            margin: UiRect::top(px(if touch_ui() { 10 } else { 18 })),
             min_height: px(44),
-            max_width: px(460),
+            max_width: px(width),
             ..default()
         },
         HelpText,
-    ));
-    p.spawn((
-        Text::new(""),
+    ))
+    .with_child((
+        TextSpan::new(""),
         font(15.0),
         TextColor(Color::srgb(1.0, 0.72, 0.55)),
         NoteText,
     ));
 }
 
-fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, compact: bool) {
+/// Sizes for a menu row.
+#[derive(Clone, Copy)]
+struct RowStyle {
+    width: f32,
+    height: f32,
+    label: f32,
+    value: f32,
+    gap: f32,
+    pad: f32,
+    arrow: f32,
+}
+
+impl RowStyle {
+    fn desktop(compact: bool) -> RowStyle {
+        RowStyle {
+            width: 460.0,
+            height: if compact { 36.0 } else { 42.0 },
+            label: 21.0,
+            value: 19.0,
+            gap: 14.0,
+            pad: 12.0,
+            arrow: 26.0,
+        }
+    }
+
+    /// Fingers need taller rows and wider arrows. The type shrinks a step
+    /// so the longest values still fit, and another in two columns.
+    fn touch(columns: usize) -> RowStyle {
+        if columns == 2 {
+            RowStyle {
+                width: 340.0,
+                height: TOUCH_TARGET,
+                label: 16.0,
+                value: 15.0,
+                gap: 6.0,
+                pad: 8.0,
+                arrow: TOUCH_TARGET,
+            }
+        } else {
+            RowStyle {
+                width: 440.0,
+                height: TOUCH_TARGET,
+                label: 19.0,
+                value: 17.0,
+                gap: 10.0,
+                pad: 12.0,
+                arrow: TOUCH_TARGET,
+            }
+        }
+    }
+}
+
+/// A touch screen's Back button, beside the page heading. It's the page's
+/// Back item, so focus and the keys treat it as any other row.
+fn spawn_back(p: &mut ChildSpawnerCommands, i: usize) {
+    p.spawn((
+        Button,
+        observe(move |_: On<Activate>, mut m: ResMut<Menu>| m.queue.push((Item::Back, 0))),
+        Node {
+            height: px(TOUCH_TARGET),
+            min_width: px(TOUCH_TARGET),
+            padding: UiRect::horizontal(px(12)),
+            column_gap: px(8),
+            align_items: AlignItems::Center,
+            border_radius: BorderRadius::all(px(6)),
+            ..default()
+        },
+        BackgroundGradient::default(),
+        Hovered::default(),
+        MenuRow(i),
+    ))
+    .with_children(|b| {
+        b.spawn((Text::new("<"), font(19.0), TextColor(palette::MUTED)));
+        b.spawn((
+            Text::new(""),
+            font(19.0),
+            TextColor(palette::TEXT),
+            RowLabel(i),
+        ));
+    });
+}
+
+fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, style: RowStyle) {
     let kind = item.kind();
     let act =
         move |d: i32| observe(move |_: On<Activate>, mut m: ResMut<Menu>| m.queue.push((item, d)));
     p.spawn((
         Node {
-            width: px(460),
-            height: px(if compact { 36 } else { 42 }),
+            width: px(style.width),
+            height: px(style.height),
             align_items: AlignItems::Center,
-            padding: UiRect::horizontal(px(12)),
-            column_gap: px(14),
+            padding: UiRect::horizontal(px(style.pad)),
+            column_gap: px(style.gap),
             border_radius: BorderRadius::all(px(6)),
             ..default()
         },
@@ -840,25 +1097,24 @@ fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, compact: bool) 
         ))
         .with_child((
             Text::new(""),
-            font(21.0),
+            font(style.label),
             TextColor(palette::TEXT),
             RowLabel(i),
         ));
         let value = (
             Text::new(""),
-            font(19.0),
+            font(style.value),
             TextColor(palette::MUTED),
             RowValue(i),
         );
         match kind {
             Kind::Stepper => {
-                // Bigger targets for fingers.
                 let arrow = |d: i32| {
                     (
                         Button,
                         act(d),
                         Node {
-                            width: px(if TOUCH { 48 } else { 26 }),
+                            width: px(style.arrow),
                             height: percent(100),
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
@@ -868,13 +1124,13 @@ fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, compact: bool) 
                 };
                 r.spawn(arrow(-1)).with_child((
                     Text::new("<"),
-                    font(19.0),
+                    font(style.value),
                     TextColor(palette::MUTED),
                 ));
                 r.spawn(value);
                 r.spawn(arrow(1)).with_child((
                     Text::new(">"),
-                    font(19.0),
+                    font(style.value),
                     TextColor(palette::MUTED),
                 ));
             }
@@ -905,7 +1161,7 @@ pub fn refresh(
         Query<(&RowLabel, &mut Text, &mut TextColor)>,
         Query<(&RowValue, &mut Text, &mut TextColor)>,
         Query<&mut Text, With<HelpText>>,
-        Query<&mut Text, With<NoteText>>,
+        Query<&mut TextSpan, With<NoteText>>,
     )>,
 ) {
     if menu.page.is_none() {
@@ -978,7 +1234,14 @@ pub fn refresh(
     {
         t.0 = help_line;
     }
-    let note = menu.note.clone().unwrap_or_default();
+    let note = menu
+        .note
+        .clone()
+        .or_else(|| {
+            let page = menu.page?;
+            touch_ui().then(|| heavy_for_a_phone(page, &settings))?
+        })
+        .map_or(String::new(), |n| format!("\n\n{n}"));
     if let Ok(mut t) = texts.p3().single_mut()
         && t.0 != note
     {
@@ -1423,5 +1686,22 @@ mod tests {
                 "{p:?}"
             );
         }
+    }
+
+    #[test]
+    fn phones_are_warned_past_eight_riders() {
+        let mut s = Settings {
+            bots: PHONE_RIDERS - 1,
+            ..Settings::default()
+        };
+        assert!(heavy_for_a_phone(Page::Race, &s).is_none());
+        s.bots = PHONE_RIDERS;
+        assert!(heavy_for_a_phone(Page::Race, &s).is_some());
+        s.humans = 4;
+        s.host_bots = PHONE_RIDERS - 4;
+        assert!(heavy_for_a_phone(Page::Host, &s).is_none());
+        s.host_bots += 1;
+        assert!(heavy_for_a_phone(Page::Host, &s).is_some());
+        assert!(heavy_for_a_phone(Page::Settings, &s).is_none());
     }
 }

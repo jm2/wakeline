@@ -22,6 +22,7 @@ mod sound;
 mod touch;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::asset::RenderAssetUsages;
@@ -52,7 +53,8 @@ pub const USAGE: &str = "usage: wakeline [--bots N] [--level easy|normal|hard] [
                 [--host [--humans N] [--port P]] [--join ADDR [--fp HEX]] [--find]
                 [--pacing uncapped|smooth|vsync] [--pipelined] [--no-shadows] [--no-bloom]
                 [--camera chase|high|overhead] [--autoplay]
-                [--screenshot PATH --after SECS [--res WxH] [--menu [--page NAME]]]
+                [--screenshot PATH --after SECS [--res WxH] [--menu [--page NAME]]
+                 [--density D]] [--touch]
        wakeline --write-sounds DIR    (save the game's sounds as WAV files)
 With no match options it opens the main menu.";
 
@@ -63,7 +65,23 @@ pub struct Launch {
     page: Option<Page>,
     settings: Settings,
     shot: Option<Shot>,
+    /// Lay the interface out for fingers (always on Android).
+    touch: bool,
 }
+
+/// The interface is laid out for fingers: bigger targets, touch wording,
+/// the touch controls. Set once at start (Android, or `--touch` to try it
+/// on a desktop).
+static TOUCH_UI: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
+
+/// Whether the interface is laid out for a touch screen.
+pub(crate) fn touch_ui() -> bool {
+    TOUCH_UI.load(Ordering::Relaxed)
+}
+
+/// The smallest thing a finger should have to hit, in logical px:
+/// Android's 48 dp guideline, about 9 mm.
+pub(crate) const TOUCH_TARGET: f32 = 48.0;
 
 /// Render offscreen, save one frame after `after` seconds, exit.
 #[derive(Resource, Clone)]
@@ -71,6 +89,10 @@ struct Shot {
     path: PathBuf,
     after: f64,
     res: (u32, u32),
+    /// Physical pixels per logical pixel, as a phone's screen density
+    /// (`--density 2.625` for a 420 dpi phone). Without it, the interface
+    /// is sized as a desktop screen of this height would be.
+    density: Option<f32>,
     image: Option<Handle<Image>>,
     started: Option<f64>,
     taken: bool,
@@ -108,6 +130,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
     let mut shot_path = None;
     let mut after = 6.0;
     let mut res = (1600, 900);
+    let mut touch = false;
+    let mut density = None;
     fn num<T: std::str::FromStr>(v: Option<String>, flag: &str) -> Result<T, String> {
         v.and_then(|s| s.parse().ok())
             .ok_or_else(|| format!("{flag} needs a number"))
@@ -200,9 +224,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
                     h.parse().map_err(|_| "--res: bad height")?,
                 );
             }
+            "--touch" => touch = true,
+            "--density" => {
+                let d: f32 = num(args.next(), "--density")?;
+                if !(0.5..=8.0).contains(&d) {
+                    return Err("--density needs a number from 0.5 to 8".into());
+                }
+                density = Some(d);
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
+    }
+    if density.is_some() && shot_path.is_none() {
+        return Err("--density goes with --screenshot".into());
     }
     if force_menu {
         direct = false;
@@ -218,6 +253,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
         path,
         after,
         res,
+        density,
         image: None,
         started: None,
         taken: false,
@@ -241,11 +277,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
         page,
         settings,
         shot,
+        touch,
     })
 }
 
 /// Run the game until it quits.
 pub fn run(cli: Launch) {
+    if cli.touch {
+        TOUCH_UI.store(true, Ordering::Relaxed);
+    }
     let mut app = App::new();
     let window = if cli.shot.is_some() {
         WindowPlugin {
@@ -351,6 +391,7 @@ pub fn run(cli: Launch) {
             (
                 hud::show,
                 hud::update,
+                hud::fit_phone_hud,
                 menu::build,
                 menu::refresh,
                 fullscreen_shortcut,
@@ -376,8 +417,23 @@ pub fn run(cli: Launch) {
 }
 
 /// The interface is laid out for at least this much room (logical px),
-/// and shrinks to fit smaller windows and screens.
-const UI_ROOM: Vec2 = Vec2::new(1280.0, 720.0);
+/// and shrinks to fit smaller windows and screens. The touch layout is made
+/// for a landscape phone, where a logical pixel is a dp: its 48 px targets
+/// come out at Android's 48 dp, and it only shrinks on screens smaller than
+/// about 760 x 360 dp.
+fn ui_room(touch: bool) -> Vec2 {
+    if touch {
+        Vec2::new(760.0, 360.0)
+    } else {
+        Vec2::new(1280.0, 720.0)
+    }
+}
+
+/// How much to shrink the interface to fit `room` logical px.
+fn fit_scale(room: Vec2, touch: bool) -> f32 {
+    let want = ui_room(touch);
+    (room.x / want.x).min(room.y / want.y).clamp(0.4, 1.0)
+}
 
 type UiRoots = Or<(
     With<hud::HudRoot>,
@@ -402,7 +458,7 @@ fn fit_ui(
         w.width() - (inset[0] + inset[2]) / sf,
         w.height() - (inset[1] + inset[3]) / sf,
     );
-    let fit = (room.x / UI_ROOM.x).min(room.y / UI_ROOM.y).clamp(0.4, 1.0);
+    let fit = fit_scale(room, touch_ui());
     if (scale.0 - fit).abs() > 0.01 {
         scale.0 = fit;
     }
@@ -639,9 +695,12 @@ fn spawn_camera(
         cam.insert(RenderTarget::Image(handle.clone().into()));
         shot.image = Some(handle);
         // No window to take a scale from: size the UI as a screen of this
-        // height usually would.
-        cam.commands()
-            .insert_resource(UiScale((h as f32 / 1080.0).max(1.0)));
+        // density would, or else as one of this height usually would.
+        let scale = match shot.density {
+            Some(d) => d * fit_scale(Vec2::new(w as f32, h as f32) / d, touch_ui()),
+            None => (h as f32 / 1080.0).max(1.0),
+        };
+        cam.commands().insert_resource(UiScale(scale));
     }
     if !settings.bloom {
         cam.remove::<Bloom>();
@@ -716,6 +775,36 @@ mod tests {
         // Holding both doesn't flip it again every frame.
         keys.clear();
         assert!(!alt_enter(&keys));
+    }
+
+    /// Landscape phones (in dp, some less a navigation bar) show the touch
+    /// layout at full size, so its 48 px targets are 48 dp; a shorter
+    /// screen shrinks it only a little.
+    #[test]
+    fn phones_show_touch_targets_full_size() {
+        for (w, h) in [
+            (915.0, 412.0),
+            (780.0, 360.0),
+            (760.0, 360.0),
+            (891.0, 387.0),
+        ] {
+            assert_eq!(fit_scale(Vec2::new(w, h), true), 1.0, "{w}x{h}");
+        }
+        let short = fit_scale(Vec2::new(732.0, 336.0), true);
+        assert!(short * TOUCH_TARGET >= 44.0, "{short}");
+        // The desktop layout is unchanged: full size from 1280x720.
+        assert_eq!(fit_scale(Vec2::new(1280.0, 720.0), false), 1.0);
+        assert!(fit_scale(Vec2::new(1024.0, 600.0), false) < 0.84);
+    }
+
+    #[test]
+    fn density_goes_with_a_screenshot() {
+        let a = |v: &[&str]| Launch::from_args(v.iter().map(|s| s.to_string()));
+        assert!(a(&["--density", "2.625"]).is_err());
+        assert!(a(&["--screenshot", "x.png", "--density", "0"]).is_err());
+        let l = a(&["--touch", "--screenshot", "x.png", "--density", "2.625"]).unwrap();
+        assert!(l.touch);
+        assert_eq!(l.shot.map(|s| s.density), Some(Some(2.625)));
     }
 
     /// A solo race runs on this app's own server, so it pauses when the app

@@ -35,3 +35,29 @@ crowded button layout over the arena.
 - A tap meant for the gauges that lands just outside them turns instead.
   The margin round them makes that less likely.
 - Untested on a real phone so far: the zones may want tuning by feel.
+
+## Later: menus for fingers
+
+Status: accepted, 2026-12-18
+
+The menus were the desktop's, shrunk to fit: on a landscape phone (about
+900×410 dp) the 1280×720 layout came out under 0.6 scale, so rows were
+21–24 dp tall and the < > arrows 27 dp wide, about half Android's 48 dp
+minimum for a touch target.
+
+- **A touch layout.** Touch screens get their own layout, made for a
+  phone of about 760×360 dp. Rows are 48 tall and arrows 48 wide, and
+  nothing shrinks on a typical phone.
+- **Width, not height.** A landscape phone has width to spare: pages with
+  more than five rows put them in two columns, a sub-page's Back sits
+  beside its heading, and the focused row's help sits to the right when
+  there's one column. The title shows, smaller, on the main page only.
+- **The HUD clears itself.** The centre banner keeps between the standings
+  and the pause button, and the frame rate and controls wrap short of the
+  gauges.
+- **Seen without a phone.** The layout is a run-time switch, on for
+  Android and `--touch` elsewhere, and `--density` sizes a screenshot as
+  a phone of that density would, so each page can be checked in a render.
+- **A warning for big matches.** A phone that hosts runs every bot and the
+  whole world. Past 8 riders, the Quick race and Host pages say a phone may
+  run slowly. A player can still choose more.

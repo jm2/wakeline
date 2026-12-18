@@ -31,10 +31,10 @@ pub struct Held {
 }
 
 impl Held {
-    /// Show the touch controls: always on Android, elsewhere once a finger
-    /// has touched the screen.
+    /// Show the touch controls: with the touch layout (always on Android),
+    /// elsewhere once a finger has touched the screen.
     pub fn in_use(&self) -> bool {
-        cfg!(target_os = "android") || self.seen
+        crate::touch_ui() || self.seen
     }
 }
 

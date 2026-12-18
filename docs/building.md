@@ -163,12 +163,29 @@ On Android:
   the top right, or Back, opens the match menu, which also changes the
   camera. Desktops with touch screens get the same controls once the screen
   is touched.
-- The interface shrinks to fit the screen and keeps clear of the system
-  bars (the safe area Android reports). It's laid out for 1280×720, as on
-  desktops, so on a landscape phone (about 900×410 dp) it comes out at a
-  little under 0.6 scale: the smallest text is then about 7 dp, under
-  Android's 12 sp guideline. Worth checking on a real phone. Showing it
-  larger would need the Host page, the tallest, to scroll or lose rows.
+- **A layout for fingers.** Touch screens get their own layout, made for
+  a landscape phone of about 760×360 dp, so on most phones (about
+  900×410 dp) nothing shrinks and a logical pixel is a dp. Menu rows are
+  48 dp tall and the < > arrows 48 dp wide, Android's minimum touch
+  target. A sub-page's Back sits beside its heading, pages with more than
+  five rows (Quick race, Host, Settings) put them in two columns, and the
+  help for the focused row sits beside or under them. The pause and
+  result panels centre. In a match, the centre banner keeps between the
+  standings and the pause button, and the frame rate and controls stack
+  up short of the gauges. Smaller screens shrink it all, and it keeps
+  clear of the system bars (the safe area Android reports). Desktops keep
+  their layout.
+- To see the touch layout without a phone, render it on a desktop:
+
+  ```bash
+  wakeline --touch --menu --page host --screenshot host.png --after 3 --res 2400x1080 --density 2.625
+  ```
+
+  `--density` sizes the interface as a phone with that many pixels per dp
+  would (2.625 and 3.0 are common); leave out `--menu` for a match.
+- **Big matches warn.** A phone hosting a game (or racing alone) runs the
+  whole world and every bot. Past 8 riders the Quick race and Host pages
+  say a phone may run slowly. It's a warning, not a limit.
 - Back works as Esc. Text fields bring up the on-screen keyboard; tapping
   the field again finishes it.
 - Phones are always full screen, so Settings has no Fullscreen row.

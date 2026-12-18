@@ -186,6 +186,12 @@ Menus mirror nodewright:
 - a help line and footer
 - the same keys
 
+Touch screens get a layout of their own (ADR 0010), switched on at run
+time (Android, or `--touch`): every target is at least 48 dp, long pages
+go in two columns, and Back moves up beside the heading. The interface
+shrinks to fit a screen smaller than 1280×720 logical pixels on a desktop,
+or 760×360 dp on a phone, and never grows past its own size.
+
 Behind the menu, a backdrop session runs a local bot match on a slowly
 orbiting camera. Sounds are synthesised at startup into WAV buffers, so
 the game ships no audio files.

@@ -84,7 +84,9 @@ Every press counts: two quick taps make two turns, even within one frame.
 
 On a touch screen (Android, or a desktop touch screen), tap the left or
 right half of the screen to turn, hold the speed gauges to brake, and use
-the pause button or Back for the menu.
+the pause button or Back for the menu. Phones get menus laid out for
+fingers, with rows and arrows at least 48 dp; `--touch` shows that layout
+on a desktop.
 
 **Quick race** puts you against bots on this computer. **Host LAN game**
 opens a game other people on the network can join. **Join LAN game** lists
@@ -116,13 +118,16 @@ wakeline [--bots N] [--level easy|normal|hard] [--arena N]
          [--host [--humans N] [--port P]] [--join ADDR [--fp HEX]] [--find]
          [--pacing uncapped|smooth|vsync] [--pipelined] [--no-shadows] [--no-bloom]
          [--camera chase|high|overhead] [--autoplay]
-         [--screenshot PATH --after SECS [--res WxH] [--menu [--page NAME]]]
+         [--screenshot PATH --after SECS [--res WxH] [--menu [--page NAME]]
+          [--density D]] [--touch]
 wakeline --write-sounds DIR
 ```
 
 With no match options it opens the main menu. `--screenshot` renders
 off-screen, saves one image and exits, so it works on machines without a
-display.
+display. With `--density D` its interface is sized as a phone of that
+pixel density would size it, and `--touch` gives it the touch layout:
+`--touch --res 2400x1080 --density 2.625` is a typical landscape phone.
 
 To run a game with no window, such as on a spare machine:
 
