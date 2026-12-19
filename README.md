@@ -8,7 +8,7 @@ Wakeline is written from scratch in Rust with [Bevy](https://bevyengine.org),
 plays over the LAN with no setup, and is free software under the GNU GPL,
 version 3 or later.
 
-> **Status: early development (0.0.1).** The rules, bots, LAN play and the
+> **Status: early development (0.1.0).** The rules, bots, LAN play and the
 > menus work. The numbers in the ruleset have been tuned against bots but
 > not yet against real players.
 

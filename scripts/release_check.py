@@ -69,13 +69,10 @@ def tag_version(tag: str) -> str | None:
 def release_name(version: str) -> str:
     """Return the GitHub release display name for a Semantic Version.
 
-    A prerelease names its own stage (``v0.3.0-beta.1``). A plain 0.x release
-    belongs to the alpha series, labelled as the sibling projects label
-    theirs ("Wakeline v0.1.0 Alpha"); 1.0 and later carry no stage label.
+    The version as it is, with no stage label: a prerelease already names its
+    stage (``v0.3.0-beta.1``), and a plain release, 0.x included, is a release.
     """
-    if "-" in version.split("+", 1)[0] or not version.startswith("0."):
-        return f"Wakeline v{version}"
-    return f"Wakeline v{version} Alpha"
+    return f"Wakeline v{version}"
 
 
 def cargo_manifest_version(manifest: str) -> str | None:

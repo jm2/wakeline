@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-19
+
 ### Added
 
 - A light-cycle game for the LAN: a deterministic simulation at 1 kHz, the host
@@ -23,10 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   background (ADRs 0010 and 0011).
 - Packages for Linux (.deb, .rpm, Arch, Flatpak, AppImage), macOS, Windows and
   Android, with the licences of every crate they contain.
+- Limits for hostile peers on the LAN (ADR 0013). A host caps connections,
+  stream data, message sizes and how fast each player can send. A client
+  checks every match it is sent before following it. Names and other text
+  from the network are cleaned before they are shown.
 
-### Security
-
-- Limits for hostile peers on the LAN (ADR 0013). A host now caps
-  connections, stream data, message sizes and how fast each player can send.
-  A client checks every match it is sent before following it. Names and other
-  text from the network are cleaned before they are shown.
+[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/jm2/wakeline/releases/tag/v0.1.0

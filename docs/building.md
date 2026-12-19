@@ -131,10 +131,16 @@ jm2/wakeline` should show no Android ones.
 The release workflow's `android` job builds the package with a throwaway
 key. `android-sign` then signs it again with this one. It checks out and
 runs nothing of the project's, and it stops the release unless the
-certificate is the one `ANDROID_CERTIFICATE_SHA256` names. Without the
-secrets and the variable, a release stops there. Only a tagged release
-uses the environment and gets the key: a dry run's package, and CI's, keep
-the throwaway one.
+certificate is the one `ANDROID_CERTIFICATE_SHA256` names. Once the
+variable is set, a release without the secrets stops there. Only a tagged
+release uses the environment and gets the key: a dry run's package, and
+CI's, keep the throwaway one.
+
+Until the variable is set, the project has no key, and a release keeps the
+throwaway key too, saying so in its notes (0.1.0 shipped this way). A
+release signed with the project's key won't install over one of those:
+players uninstall it first. So make the key before a release whose players
+should be able to update in place.
 
 ## Plain archives
 

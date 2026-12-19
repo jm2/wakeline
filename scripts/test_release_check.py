@@ -149,10 +149,10 @@ class ReleaseCheckTests(unittest.TestCase):
         self.assertIsNone(release_check.arch_pkgbuild_version("_pkgver=1.2.3\n"))
         self.assertIsNone(release_check.arch_pkgbuild_version('pkgver="1.2.3" # generated\n'))
 
-    def test_release_name_labels_only_plain_alpha_series_releases(self) -> None:
+    def test_release_name_is_the_version_with_no_stage_label(self) -> None:
         for version, name in (
-            ("0.2.0", "Wakeline v0.2.0 Alpha"),
-            ("0.2.1+build.5", "Wakeline v0.2.1+build.5 Alpha"),
+            ("0.1.0", "Wakeline v0.1.0"),
+            ("0.2.1+build.5", "Wakeline v0.2.1+build.5"),
             ("0.3.0-beta.1", "Wakeline v0.3.0-beta.1"),
             ("0.3.0-rc.1+build", "Wakeline v0.3.0-rc.1+build"),
             ("1.0.0", "Wakeline v1.0.0"),
