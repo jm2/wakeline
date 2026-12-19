@@ -53,9 +53,16 @@ Compress-Archive -Path $stage -DestinationPath $zip
 Write-Host "wrote $zip"
 
 if ($Installer) {
-    $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
-    if (-not $iscc) { $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
-    if (-not (Test-Path $iscc)) { throw 'needs Inno Setup 6 (ISCC.exe)' }
+    # On PATH, or where its installer (and choco's) puts it. No property of a
+    # missing command is read: strict mode stops on that.
+    $onPath = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    $iscc = @(
+        $(if ($onPath) { $onPath.Source }),
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+        "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $iscc) { throw 'needs Inno Setup 6 (ISCC.exe): choco install innosetup' }
     $parts = ($version -split '[-+]')[0] -split '\.'
     $numeric = "$($parts[0]).$($parts[1]).$($parts[2]).0"
     $root = (Get-Location).Path
