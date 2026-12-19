@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Python (the release scripts' tests)
+__pycache__/
+
 # Editors / OS
 .DS_Store
 *.swp
