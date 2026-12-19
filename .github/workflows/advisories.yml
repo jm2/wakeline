@@ -1,0 +1,81 @@
+# CI checks the Cargo dependencies against the RustSec advisory database on
+# every push and pull request, but an advisory published between pushes would
+# wait for the next one. Check daily, against two lockfiles: main's, and the
+# latest release's, which is what players run (it can differ from main's for
+# weeks). A failed scheduled run notifies the repository owner.
+#
+# The release's tree is checked with main's policy (deny.toml), except that a
+# yanked crate only warns there: a yank alone is not a vulnerability (an
+# advisory is what fails), and a published release can't be changed, only
+# superseded. A yank in main's lockfile still fails, as `cargo update` fixes
+# it.
+name: Rust advisories
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Two jobs, so that neither lockfile's check depends on the other: a failure
+  # to find the latest release can't skip main's, and an advisory in main's
+  # can't skip the release's.
+  main:
+    name: cargo-deny advisories (main)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: main's Cargo.lock
+        run: cargo deny --locked check advisories
+
+  release:
+    name: cargo-deny advisories (latest release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # main's deny.toml (the policy) ...
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the latest release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # No release yet: nothing of the kind to check.
+          count="$(gh api "repos/$REPOSITORY/releases?per_page=1" --jq 'map(select(.draft | not)) | length')"
+          if [[ "$count" == 0 ]]; then
+            echo "::notice::no published release yet"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag="$(gh release view --repo "$REPOSITORY" --json tagName --jq .tagName)"
+          SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          [[ "$tag" =~ $SEMVER ]] || { echo "unexpected latest release tag '$tag'" >&2; exit 1; }
+          echo "latest release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # ... over the release's tree and Cargo.lock.
+      - if: steps.release.outputs.tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          path: release
+          persist-credentials: false
+      - if: steps.release.outputs.tag != ''
+        name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - if: steps.release.outputs.tag != ''
+        name: The latest release's Cargo.lock (${{ steps.release.outputs.tag }})
+        working-directory: release
+        run: |
+          cp ../deny.toml deny.toml
+          cargo deny --locked check --warn yanked advisories
