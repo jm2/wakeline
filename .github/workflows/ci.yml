@@ -1,0 +1,137 @@
+# Checks every push and pull request: formatting, lints and tests on Linux,
+# dependency licences and advisories, the release scripts, a Windows
+# cross-build check, and the Android app (docs/building.md).
+#
+# Every action is pinned by commit (scripts/test_workflows.py checks), and no
+# job keeps the checkout's token.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental builds only cost space on a fresh runner.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Format, lints and tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  scripts:
+    name: Release scripts and workflow rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -I scripts/test_release_check.py
+      - run: python3 -I scripts/test_workflows.py
+      - name: Shell scripts parse
+        run: for s in scripts/*.sh packaging/appimage/AppRun packaging/arch/PKGBUILD; do bash -n "$s"; done
+
+  licences:
+    name: Dependency licences and sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check licenses bans sources
+
+  advisories:
+    name: Security advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # A new advisory against a dependency shouldn't block unrelated work;
+    # it shows up here as a failed (but allowed) job, and in the daily
+    # Rust advisories workflow.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
+  windows:
+    name: Windows cross-build check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --target x86_64-pc-windows-gnu --bin wakeline --bin wakeline-server
+
+  android:
+    name: Android app (arm64 and x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Pinned: the notices it writes can change between versions.
+      - name: Install cargo-about
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      # The runner image has the Android SDK, NDKs and a JDK; the newest NDK
+      # links for 16 KB pages. One APK for phones and emulators, signed with
+      # a throwaway debug key: for trying on a phone, not for handing out.
+      - run: |
+          export ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          scripts/build-android.sh --profile release --debug-key
+      # Kept as a download only for main's own pushes.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-android
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 14
