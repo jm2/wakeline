@@ -8,6 +8,17 @@ Wakeline is written from scratch in Rust with [Bevy](https://bevyengine.org),
 plays over the LAN with no setup, and is free software under the GNU GPL,
 version 3 or later.
 
+<!-- Rendered with Mesa's software Vulkan (lavapipe), so the race ran at a
+     few frames a second, and runs differ: a rerun shows another moment.
+       wakeline --menu --screenshot menu.png --after 8 --res 1920x1080
+       wakeline --bots 7 --seed 8 --arena 96 --trail 0 --camera high
+                --screenshot race.png --after 6 --res 1920x1080
+     then each: magick X.png -quality 92 -define webp:method=6 X.webp -->
+<p align="center">
+  <img src="docs/images/main-menu.webp" width="49%" alt="The main menu: the Wakeline title and the menu, Quick race, Host LAN game, Join LAN game, Settings and Quit, on the left, over a slowly turning arena where bots' walls of light cross the grid.">
+  <img src="docs/images/eight-rider-race.webp" width="49%" alt="An eight-rider race from the high camera, behind the player's orange rider as it grinds along a pink wall at speed 59.4. Green, pink, purple and red walls fold across the arena ahead; the standings are at the top left and the speed, rubber and brake gauges at the bottom.">
+</p>
+
 > **Status: early development (0.1.0).** The rules, bots, LAN play and the
 > menus work. The numbers in the ruleset have been tuned against bots but
 > not yet against real players.
@@ -125,9 +136,11 @@ wakeline --write-sounds DIR
 
 With no match options it opens the main menu. `--screenshot` renders
 off-screen, saves one image and exits, so it works on machines without a
-display. With `--density D` its interface is sized as a phone of that
-pixel density would size it, and `--touch` gives it the touch layout:
-`--touch --res 2400x1080 --density 2.625` is a typical landscape phone.
+display. Its HUD leaves out the frame rate, ping and rollback figures,
+which would describe the machine taking the picture. With `--density D`
+its interface is sized as a phone of that pixel density would size it,
+and `--touch` gives it the touch layout: `--touch --res 2400x1080
+--density 2.625` is a typical landscape phone.
 
 To run a game with no window, such as on a spare machine:
 

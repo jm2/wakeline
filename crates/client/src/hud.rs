@@ -546,6 +546,7 @@ pub fn update(
         Query<&mut Text, With<Stats>>,
     )>,
     touch: Res<crate::touch::Held>,
+    shot: Option<Res<crate::Shot>>,
 ) {
     let world = s.world();
     // Before a match, the panel lists the lobby's seats instead.
@@ -764,6 +765,11 @@ pub fn update(
         }
     }
     line.push('\n');
+    // A screenshot leaves the figures out: they'd describe the machine
+    // taking it, which may well be drawing without a GPU.
+    if shot.is_some() {
+        line.clear();
+    }
     line.push_str(if touch.in_use() {
         TOUCH_CONTROLS
     } else {
