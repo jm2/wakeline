@@ -1,0 +1,757 @@
+# Release packaging, as the sibling projects (transom, balun) do it. A
+# maintainer runs it by hand:
+# - on an existing annotated tag vX.Y.Z, naming it twice:
+#     gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
+#   The run is the tag's: GITHUB_REF is refs/tags/vX.Y.Z and GITHUB_SHA its
+#   commit, so the build provenance names exactly the source that was built.
+#   prepare refuses anything else: a run from a branch, a lightweight tag, a
+#   tag whose commit isn't on main. It checks that every version declaration
+#   agrees (scripts/release_check.py). Then:
+#   - every package is built from that commit;
+#   - the exact asset list is checksummed and attested;
+#   - the attestations are verified as users verify them; and
+#   - a DRAFT release is created with the assets and the tag's CHANGELOG
+#     section.
+#   Nothing is public until the draft is published by hand.
+# - with no tag: package the selected branch as a dry run; nothing is
+#   published, and the Android package keeps its throwaway key.
+#
+# Every action is pinned by commit and every container by digest
+# (scripts/test_workflows.py checks); Dependabot keeps the actions current.
+# Every build is --locked, and none uses a cache from earlier runs.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated release tag (vX.Y.Z), which must also be the ref the workflow runs on (--ref vX.Y.Z); empty = dry run of the selected branch
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The release assets, exactly: checksums and publish refuse any other set.
+  RELEASE_ASSETS: >-
+    wakeline-aarch64.rpm wakeline-amd64.deb wakeline-arm64.deb
+    wakeline-android.apk
+    wakeline-linux-aarch64.AppImage wakeline-linux-x86_64.AppImage
+    wakeline-linux-aarch64.flatpak wakeline-linux-x86_64.flatpak
+    wakeline-macos-universal.dmg
+    wakeline-windows-aarch64-setup.exe wakeline-windows-aarch64.zip
+    wakeline-windows-x86_64-setup.exe wakeline-windows-x86_64.zip
+    wakeline-x86_64.pkg.tar.zst wakeline-x86_64.rpm
+
+jobs:
+  prepare:
+    name: Resolve release source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      build_ref: ${{ steps.source.outputs.build_ref }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.source.outputs.version }}
+      release_name: ${{ steps.source.outputs.release_name }}
+    steps:
+      - name: Validate requested tag
+        id: release
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ -z "$TAG" ]]; then
+            echo "dry run: packaging $GITHUB_REF_NAME, nothing will be published"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          [[ "$TAG" =~ $SEMVER ]] || { echo "tag must be vX.Y.Z[-pre]; got '$TAG'" >&2; exit 1; }
+          # The run must be the tag's own: the provenance records GITHUB_REF and
+          # GITHUB_SHA, so they have to be the tag and the commit that is built.
+          if [[ "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo "a release runs on its tag: gh workflow run release.yml --ref $TAG -f tag=$TAG (this run's ref is $GITHUB_REF)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      # The whole history, tags and branches: the release tag must be on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test the release check and the workflows' rules
+        run: |
+          python3 -I scripts/test_release_check.py
+          python3 -I scripts/test_workflows.py
+      - name: Resolve immutable source and version
+        id: source
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          VERSION="$(awk -F'"' '/^\[workspace.package\]/{p=1; next} p && /^version = /{print $2; exit}' Cargo.toml)"
+          HEAD="$(git rev-parse HEAD)"
+          [[ "$HEAD" == "$GITHUB_SHA" ]] || { echo "checked out $HEAD, not the run's commit $GITHUB_SHA" >&2; exit 1; }
+          if [[ -n "$TAG" ]]; then
+            if [[ "$(git cat-file -t "refs/tags/${TAG}")" != tag ]]; then
+              echo "release tag ${TAG} must be annotated" >&2
+              exit 1
+            fi
+            # The tag object names itself, and points at the commit this run
+            # builds (a tag moved after the run started would not). Only its
+            # header lines, which end at the first blank line: the message may
+            # say "tag ..." too.
+            if [[ "$(git cat-file tag "refs/tags/${TAG}" | sed -n '/^$/q; s/^tag //p')" != "$TAG" ]]; then
+              echo "the tag object at refs/tags/${TAG} names another tag" >&2
+              exit 1
+            fi
+            if [[ "$(git rev-parse "refs/tags/${TAG}^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "refs/tags/${TAG} no longer points at $GITHUB_SHA" >&2
+              exit 1
+            fi
+            # Only reviewed code is released: the tagged commit must be on main.
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+              echo "${TAG} (${GITHUB_SHA}) is not on main; tag a commit of main" >&2
+              exit 1
+            fi
+            # Every version declaration must agree with the tag before anything is built.
+            python3 -I scripts/release_check.py --tag "$TAG"
+            VERSION="${TAG#v}"
+            echo "release_name=$(python3 -I scripts/release_check.py --tag "$TAG" --release-name)" >> "$GITHUB_OUTPUT"
+          fi
+          echo "build_ref=$HEAD" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      # The draft's body is the changelog section for this exact version, so the
+      # release notes are reviewed in the tagged source, not typed later.
+      - name: Extract the release notes from the changelog
+        if: steps.release.outputs.tag != ''
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          CERTIFICATE: ${{ vars.ANDROID_CERTIFICATE_SHA256 }}
+        run: |
+          python3 -I - "$VERSION" "$CERTIFICATE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version, certificate = sys.argv[1], sys.argv[2].replace(":", "").lower()
+          # android-sign refuses any other key, so this is the one players check.
+          if not re.fullmatch(r"[0-9a-f]{64}", certificate):
+              sys.exit("ANDROID_CERTIFICATE_SHA256 isn't a SHA-256 fingerprint (docs/building.md)")
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]: |\Z)",
+              text,
+              re.M | re.S,
+          )
+          if section is None:
+              sys.exit(f"CHANGELOG.md has no '## [{version}]' section")
+          body = section.group(1).strip()
+          if not body:
+              sys.exit(f"CHANGELOG.md section for {version} is empty")
+          body += (
+              "\n\n---\n\nThe Android package's signing certificate, SHA-256 "
+              f"(compare with `apksigner verify --print-certs`): `{certificate}`. "
+              "To check the other downloads, see SECURITY.md."
+          )
+          Path("release-notes").mkdir()
+          Path("release-notes/RELEASE_NOTES.md").write_text(body + "\n", encoding="utf-8")
+          PY
+      - name: Upload the release notes
+        if: steps.release.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes/RELEASE_NOTES.md
+          if-no-files-found: error
+
+  # The licence of every crate in the game, written once and shipped in every
+  # package (scripts/notices.sh). cargo-about is pinned: its output can change
+  # between versions.
+  notices:
+    name: Licence notices
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Write the notices
+        run: |
+          cargo install --locked cargo-about --version 0.9.3 --features cli
+          scripts/notices.sh
+          test -s dist/THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notices
+          path: dist/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak (${{ matrix.arch }})
+    needs: [prepare, notices]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:111099b6eb3dab58357243adadd105d897457245c735dda9f81e58e95622b766 # freedesktop-26.08, 2026-12-18
+      options: --privileged
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      # The build is offline: every crate Cargo.lock names, by checksum.
+      - name: Cargo sources from Cargo.lock
+        run: python3 -I packaging/flatpak/cargo-sources.py Cargo.lock > packaging/flatpak/cargo-sources.json
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          bundle: wakeline-linux-${{ matrix.arch }}.flatpak
+          manifest-path: packaging/flatpak/io.github.jm2.Wakeline.yml
+          # Hermetic release builds: no flatpak-builder state from earlier runs.
+          cache: false
+          restore-cache: false
+          arch: ${{ matrix.arch }}
+          upload-artifact: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-linux-${{ matrix.arch }}-flatpak
+          path: wakeline-linux-${{ matrix.arch }}.flatpak
+          if-no-files-found: error
+
+  macos:
+    name: macOS (universal)
+    needs: [prepare, notices]
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      # Apple silicon and Intel in one app, signed ad hoc.
+      - name: Build .app and .dmg
+        run: scripts/bundle-macos.sh --dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-macos-universal
+          path: dist/wakeline-macos-universal.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    needs: [prepare, notices]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # aws-lc-sys (QUIC's TLS) assembles with its own prebuilt NASM on x64,
+          # and builds with the image's clang-cl on arm64.
+          - { arch: x86_64, runner: windows-2025, nasm: "1" }
+          - { arch: aarch64, runner: windows-11-arm, nasm: "" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.arch }}-pc-windows-msvc
+      - name: Install Inno Setup
+        run: choco install innosetup --version 6.7.1 --allow-downgrade -y --no-progress
+      - name: Build zip and installer
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.nasm }}
+        run: pwsh -File scripts/package-windows.ps1 -Arch ${{ matrix.arch }} -Installer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-windows-${{ matrix.arch }}
+          path: |
+            dist/wakeline-windows-${{ matrix.arch }}.zip
+            dist/wakeline-windows-${{ matrix.arch }}-setup.exe
+          if-no-files-found: error
+
+  # One package for arm64 and x86_64. It leaves this job signed with a throwaway
+  # key: android-sign, which runs none of this code, has the project's.
+  android:
+    name: Android
+    needs: [prepare, notices]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+      # The runner image has the SDK, NDKs and a JDK; the newest NDK links
+      # for 16 KB pages.
+      - name: Build the package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          export ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          scripts/build-android.sh --debug-key
+          mv "dist/wakeline-$VERSION-android.apk" dist/wakeline-android.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-android
+          path: dist/wakeline-android.apk
+          if-no-files-found: error
+
+  # Android installs an update only if it has the installed package's key, so
+  # every release must be signed with the same one (docs/building.md, "Android
+  # signing"). This job checks out nothing, so no project or build code runs
+  # beside the key. The key is in the android-release environment, which only
+  # v* tags can use; a dry run has no tag, so it doesn't ask for the
+  # environment, and doesn't get the key.
+  android-sign:
+    name: Sign the Android package
+    needs: [prepare, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ needs.prepare.outputs.tag != '' && 'android-release' || '' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: apk
+          name: unsigned-android
+      # Only a release's package: a dry run, from any branch, never gets the key.
+      - name: Sign with the project's key
+        env:
+          KEYSTORE: ${{ needs.prepare.outputs.tag != '' && secrets.ANDROID_KEYSTORE || '' }}
+          KEYSTORE_PASSWORD: ${{ needs.prepare.outputs.tag != '' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          CERTIFICATE: ${{ vars.ANDROID_CERTIFICATE_SHA256 }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAG" ]]; then
+            echo "::notice::a dry run: the package keeps its throwaway key"
+            exit 0
+          fi
+          if [[ -z "$KEYSTORE" || -z "$KEYSTORE_PASSWORD" || -z "$CERTIFICATE" ]]; then
+            echo "the Android signing key isn't set up (docs/building.md, \"Android signing\")" >&2
+            exit 1
+          fi
+          key="$RUNNER_TEMP/android.p12"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && base64 -d <<< "$KEYSTORE" > "$key")
+          apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          for apk in apk/*.apk; do
+            # Android 8 (API 26) and later: v2 and v3 signatures only.
+            "$apksigner" sign --ks "$key" --ks-pass env:KEYSTORE_PASSWORD \
+              --v1-signing-enabled false --v4-signing-enabled false "$apk"
+            certs=$("$apksigner" verify --print-certs "$apk")
+            { echo "### ${apk##*/}"; echo "$certs"; } >> "$GITHUB_STEP_SUMMARY"
+            # A different key would make the release one no installed copy can update to.
+            pin=${CERTIFICATE//:/}
+            [[ $(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$certs") == "${pin,,}" ]] || {
+              echo "${apk##*/} isn't signed with the certificate ANDROID_CERTIFICATE_SHA256 names" >&2
+              exit 1
+            }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-android
+          path: apk/*.apk
+          if-no-files-found: error
+
+  # Built on Ubuntu 22.04 (glibc 2.35): the package installs on it, Debian 12
+  # and everything newer. Its dependencies are worked out from the binaries.
+  linux-deb:
+    name: Debian package (${{ matrix.arch }})
+    needs: [prepare, notices]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f # 22.04, 2026-12-18
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git dpkg-dev \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build .deb
+        run: |
+          cargo build --release --locked --bin wakeline --bin wakeline-server
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo deb -p client --no-build --output dist/wakeline-${{ matrix.arch }}.deb
+          dpkg-deb --field dist/wakeline-${{ matrix.arch }}.deb Depends
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/wakeline-${{ matrix.arch }}.deb
+          test -x /usr/bin/wakeline && test -x /usr/bin/wakeline-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-${{ matrix.arch }}-deb
+          path: dist/wakeline-${{ matrix.arch }}.deb
+          if-no-files-found: error
+
+  # Ubuntu 22.04 too: the AppImage carries no libraries (the game needs only
+  # what every desktop has), so it runs on glibc 2.35 and later.
+  linux-appimage:
+    name: AppImage (${{ matrix.arch }})
+    needs: [prepare, notices]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f # 22.04, 2026-12-18
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git binutils squashfs-tools \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # The runtime it starts with is pinned by version and SHA-256 in the script.
+      - name: Build the AppImage
+        run: |
+          scripts/build-appimage.sh
+          cd dist && ./wakeline-linux-${{ matrix.arch }}.AppImage --appimage-extract > /dev/null
+          test -x squashfs-root/usr/bin/wakeline && test -x squashfs-root/usr/bin/wakeline-server
+          rm -rf squashfs-root
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-linux-${{ matrix.arch }}-appimage
+          path: dist/wakeline-linux-${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+
+  linux-rpm:
+    name: RPM (${{ matrix.arch }})
+    needs: [prepare, notices]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    container: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c # 45, 2026-12-18
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Install build dependencies
+        run: >-
+          dnf install -y --setopt=install_weak_deps=False git gcc python3 rustup pkgconf-pkg-config
+          alsa-lib-devel systemd-devel wayland-devel libxkbcommon-devel rpm-build
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      # rpm-build provides find-requires, which cargo-generate-rpm uses for the
+      # automatic library requirements.
+      # RPM forbids a hyphen in Version, and cargo-generate-rpm would copy the
+      # crate's version as it is; release_check gives the tilde spelling that
+      # sorts a prerelease before its release.
+      - name: Build .rpm
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          rpm_version=$(python3 -I scripts/release_check.py --tag "v$VERSION" --rpm-version)
+          rustup-init -y --profile minimal
+          . "$HOME/.cargo/env"
+          cargo build --release --locked --bin wakeline --bin wakeline-server
+          cargo install cargo-generate-rpm --version 0.21.0 --locked
+          cargo generate-rpm -p crates/client -s "version = \"$rpm_version\"" \
+            -o dist/wakeline-${{ matrix.arch }}.rpm
+          rpm -qp --queryformat '%{VERSION}\n' dist/wakeline-${{ matrix.arch }}.rpm | grep -Fx "$rpm_version"
+          dnf install -y ./dist/wakeline-${{ matrix.arch }}.rpm
+          test -x /usr/bin/wakeline && test -x /usr/bin/wakeline-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-${{ matrix.arch }}-rpm
+          path: dist/wakeline-${{ matrix.arch }}.rpm
+          if-no-files-found: error
+
+  linux-arch:
+    name: Arch Linux package (x86_64)
+    needs: [prepare, notices]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a # base-devel, 2026-12-18
+    steps:
+      - name: Install build dependencies
+        run: >-
+          pacman -Syu --noconfirm git rust alsa-lib gcc-libs glibc hicolor-icon-theme
+          libxkbcommon systemd-libs vulkan-icd-loader wayland
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notices
+          path: dist
+      - name: Build package (unprivileged)
+        run: |
+          useradd -m builder
+          chown -R builder .
+          # dist.sh writes the source tarball to dist/; makepkg wants its
+          # sources beside the PKGBUILD.
+          su builder -c 'scripts/dist.sh && cp dist/wakeline-*-source.tar.gz dist/THIRD-PARTY-LICENSES.txt packaging/arch/ && cd packaging/arch && makepkg --noconfirm --nodeps'
+          cp packaging/arch/wakeline-*.pkg.tar.zst dist/wakeline-x86_64.pkg.tar.zst
+          pacman -U --noconfirm dist/wakeline-x86_64.pkg.tar.zst
+          test -x /usr/bin/wakeline && test -x /usr/bin/wakeline-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wakeline-x86_64-arch
+          path: dist/wakeline-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  checksums:
+    name: SHA256 checksums
+    needs: [prepare, flatpak, macos, windows, android-sign, linux-deb, linux-appimage, linux-rpm, linux-arch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          # The packages only (not the notices or the release notes).
+          pattern: wakeline-*
+          merge-multiple: true
+      - name: Generate SHA256SUMS over the exact asset list
+        run: |
+          set -euo pipefail
+          cd artifacts
+          read -r -a expected <<< "$RELEASE_ASSETS"
+          # Exactly the expected files: nothing missing, nothing extra, no directories.
+          if ! diff <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort) \
+                    <(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort); then
+            echo "the build artifacts are not exactly the ${#expected[@]} release assets (diff above)" >&2
+            exit 1
+          fi
+          sha256sum "${expected[@]}" | LC_ALL=C sort -k2 > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS.txt
+          if-no-files-found: error
+
+  attest:
+    name: Attest build provenance
+    if: needs.prepare.outputs.tag != ''
+    needs: [prepare, checksums]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: SHA256SUMS.txt
+
+  # Verify every asset as a user would (SECURITY.md): its provenance must name
+  # this repository's release workflow, the tag and the tag's commit.
+  verify-provenance:
+    name: Verify build provenance
+    if: needs.prepare.outputs.tag != ''
+    needs: [prepare, checksums, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          pattern: wakeline-*
+          merge-multiple: true
+      - name: gh attestation verify, pinned to the tag and its commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.build_ref }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          read -r -a expected <<< "$RELEASE_ASSETS"
+          for f in "${expected[@]}"; do
+            # A new attestation can take a moment to be served.
+            for try in 1 2 3 4 5 6; do
+              if gh attestation verify "$f" --repo "$REPOSITORY" \
+                   --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+                   --source-ref "refs/tags/$TAG" --source-digest "$SOURCE_SHA" \
+                   --deny-self-hosted-runners > /dev/null; then
+                echo "$f: provenance verified (refs/tags/$TAG at $SOURCE_SHA)"
+                continue 2
+              fi
+              sleep $((try * 10))
+            done
+            echo "$f: provenance does not verify for refs/tags/$TAG at $SOURCE_SHA" >&2
+            exit 1
+          done
+
+  # The only job with a repository write token. It checks out no project or
+  # build code and creates a draft release, so nothing is public until a
+  # maintainer publishes it. It uploads exactly the release assets, and only
+  # after checking them against the SHA256SUMS.txt that was attested.
+  publish:
+    name: Create draft release
+    if: needs.prepare.outputs.tag != ''
+    needs: [prepare, checksums, attest, verify-provenance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          pattern: wakeline-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SHA256SUMS
+          path: checksums
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: notes
+      - name: Check the assets against SHA256SUMS.txt
+        id: assets
+        run: |
+          set -euo pipefail
+          read -r -a expected <<< "$RELEASE_ASSETS"
+          sorted() { printf '%s\n' "$@" | LC_ALL=C sort; }
+          # Exactly the expected files, and SHA256SUMS.txt lists exactly them.
+          if ! diff <(sorted "${expected[@]}") <(find release-assets -mindepth 1 -printf '%P\n' | LC_ALL=C sort); then
+            echo "the downloaded artifacts are not exactly the ${#expected[@]} release assets (diff above)" >&2
+            exit 1
+          fi
+          if ! diff <(sorted "${expected[@]}") <(awk '{ sub(/^\*/, "", $2); print $2 }' checksums/SHA256SUMS.txt | LC_ALL=C sort); then
+            echo "SHA256SUMS.txt doesn't list exactly the release assets (diff above)" >&2
+            exit 1
+          fi
+          (cd release-assets && sha256sum --strict --check ../checksums/SHA256SUMS.txt)
+          {
+            echo 'files<<EOF'
+            for f in "${expected[@]}"; do echo "release-assets/$f"; done
+            echo checksums/SHA256SUMS.txt
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      # A rerun must never rewrite assets of a release that's already published:
+      # only a missing release, or exactly one draft for this tag holding nothing
+      # but files this run replaces, may proceed. The release action replaces
+      # assets by name and leaves others alone, so any other file would be
+      # published unchecked.
+      - name: Refuse a published release, or a draft with other files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # A failed lookup must not look like "no release exists".
+          if ! listing="$(gh api --paginate "repos/${REPOSITORY}/releases" \
+                --jq ".[] | select(.tag_name == \"${TAG}\") | \"\(.id) \(.draft)\"")"; then
+            echo "could not list the releases for ${TAG}; refusing to publish unchecked" >&2
+            exit 1
+          fi
+          mapfile -t releases < <(grep -v '^$' <<< "${listing}" || true)
+          case "${#releases[@]}" in
+            0) echo "no release for ${TAG} yet; a draft will be created"; exit 0 ;;
+            1) read -r id draft <<< "${releases[0]}" ;;
+            *) echo "found ${#releases[@]} releases for ${TAG}; refusing to guess" >&2; exit 1 ;;
+          esac
+          if [ "${draft}" != true ]; then
+            echo "release ${TAG} is already published; refusing to modify it" >&2
+            exit 1
+          fi
+          if ! names="$(gh api --paginate "repos/${REPOSITORY}/releases/${id}/assets" --jq '.[].name')"; then
+            echo "could not list the draft's assets for ${TAG}; refusing to publish unchecked" >&2
+            exit 1
+          fi
+          read -r -a expected <<< "$RELEASE_ASSETS"
+          extra="$(LC_ALL=C comm -23 <(grep -v '^$' <<< "${names}" | LC_ALL=C sort -u || true) \
+            <(printf '%s\n' "${expected[@]}" SHA256SUMS.txt | LC_ALL=C sort -u))"
+          if [ -n "${extra}" ]; then
+            echo "the draft for ${TAG} holds files this run wouldn't replace; delete them from the draft, then run again:" >&2
+            while IFS= read -r f; do printf '  %s\n' "$f"; done <<< "${extra}" >&2
+            exit 1
+          fi
+          echo "one draft exists for ${TAG}; its assets will be replaced"
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.release_name }}
+          body_path: notes/RELEASE_NOTES.md
+          draft: true
+          prerelease: ${{ contains(needs.prepare.outputs.version, '-') }}
+          fail_on_unmatched_files: true
+          files: ${{ steps.assets.outputs.files }}
