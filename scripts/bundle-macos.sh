@@ -45,12 +45,20 @@ codesign --verify --strict "$app"
 
 if $dmg; then
     out=dist/wakeline-macos-universal.dmg
-    stage=$(mktemp -d -p "${TMPDIR:-/tmp}" wl-dmg.XXXX)
+    # The template form: macOS's mktemp may not take -p.
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/wl-dmg.XXXXXX")
     trap 'rm -rf "$stage"' EXIT
     cp -R "$app" "$stage/"
     ln -s /Applications "$stage/Applications"
-    rm -f "$out"
-    hdiutil create -volname Wakeline -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$out"
+    # hdiutil sometimes fails with "Resource busy" on a busy Mac (CI runners
+    # especially), so it gets three tries.
+    for try in 1 2 3; do
+        rm -f "$out"
+        hdiutil create -volname Wakeline -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$out" && break
+        [ "$try" -lt 3 ] || exit 1
+        echo "hdiutil create failed; trying again" >&2
+        sleep 10
+    done
     hdiutil verify "$out"
 else
     out=dist/wakeline-$version-macos.zip

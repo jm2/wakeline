@@ -137,7 +137,8 @@ jobs:
 
           version, certificate = sys.argv[1], sys.argv[2].replace(":", "").lower()
           # android-sign refuses any other key, so this is the one players check.
-          if not re.fullmatch(r"[0-9a-f]{64}", certificate):
+          # Unset, the project has no key yet, and the package keeps its one-off one.
+          if certificate and not re.fullmatch(r"[0-9a-f]{64}", certificate):
               sys.exit("ANDROID_CERTIFICATE_SHA256 isn't a SHA-256 fingerprint (docs/building.md)")
           text = Path("CHANGELOG.md").read_text(encoding="utf-8")
           section = re.search(
@@ -150,11 +151,18 @@ jobs:
           body = section.group(1).strip()
           if not body:
               sys.exit(f"CHANGELOG.md section for {version} is empty")
-          body += (
-              "\n\n---\n\nThe Android package's signing certificate, SHA-256 "
-              f"(compare with `apksigner verify --print-certs`): `{certificate}`. "
-              "To check the other downloads, see SECURITY.md."
-          )
+          if certificate:
+              android = (
+                  "The Android package's signing certificate, SHA-256 "
+                  f"(compare with `apksigner verify --print-certs`): `{certificate}`."
+              )
+          else:
+              android = (
+                  "The Android package is signed with a one-off key, as the project "
+                  "has no signing key yet. A later release signed with the project's "
+                  "key won't install over it: uninstall this one first."
+              )
+          body += f"\n\n---\n\n{android} To check the other downloads, see SECURITY.md."
           Path("release-notes").mkdir()
           Path("release-notes/RELEASE_NOTES.md").write_text(body + "\n", encoding="utf-8")
           PY
@@ -340,13 +348,14 @@ jobs:
   # signing"). This job checks out nothing, so no project or build code runs
   # beside the key. The key is in the android-release environment, which only
   # v* tags can use; a dry run has no tag, so it doesn't ask for the
-  # environment, and doesn't get the key.
+  # environment, and doesn't get the key. Until ANDROID_CERTIFICATE_SHA256 is
+  # set, the project has no key, and a release keeps the one-off one too.
   android-sign:
     name: Sign the Android package
     needs: [prepare, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: ${{ needs.prepare.outputs.tag != '' && 'android-release' || '' }}
+    environment: ${{ needs.prepare.outputs.tag != '' && vars.ANDROID_CERTIFICATE_SHA256 != '' && 'android-release' || '' }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -365,8 +374,12 @@ jobs:
             echo "::notice::a dry run: the package keeps its throwaway key"
             exit 0
           fi
-          if [[ -z "$KEYSTORE" || -z "$KEYSTORE_PASSWORD" || -z "$CERTIFICATE" ]]; then
-            echo "the Android signing key isn't set up (docs/building.md, \"Android signing\")" >&2
+          if [[ -z "$CERTIFICATE" ]]; then
+            echo "::notice::no project key yet (ANDROID_CERTIFICATE_SHA256 is unset): the package keeps its one-off key, as the release notes say"
+            exit 0
+          fi
+          if [[ -z "$KEYSTORE" || -z "$KEYSTORE_PASSWORD" ]]; then
+            echo "ANDROID_CERTIFICATE_SHA256 is set, but the key isn't in the android-release environment (docs/building.md, \"Android signing\")" >&2
             exit 1
           fi
           key="$RUNNER_TEMP/android.p12"

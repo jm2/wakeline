@@ -25,7 +25,7 @@ mdns-sd = "0.22"
 # This machine's addresses, to show a host what others can type to join
 # (the same crate mdns-sd uses).
 if-addrs = "0.16"
-sha2 = "0.10"
+sha2 = "0.11"
 serde = "1"
 
 [dev-dependencies]
