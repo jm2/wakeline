@@ -34,8 +34,10 @@ use bevy::input::keyboard::Key;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::settings::{InstanceFlags, WgpuSettings};
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::window::{AppLifecycle, WindowResolution};
 use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
@@ -318,7 +320,7 @@ pub fn run(cli: Launch) {
             ..default()
         }
     };
-    let mut plugins = DefaultPlugins.set(window).build();
+    let mut plugins = DefaultPlugins.set(window).set(render_plugin()).build();
     if !cli.settings.pipelined {
         // Simulate, draw and present in the same frame: one frame less
         // between a key press and the picture that shows it.
@@ -657,6 +659,25 @@ fn apply_settings(
         if w.mode != m {
             w.mode = m;
         }
+    }
+}
+
+/// Bevy's renderer settings, less wgpu's checks on indirect draws away from
+/// Windows. Release builds of Bevy drop those checks only when DX12 can't be
+/// picked, but its default list of backends names DX12 on every platform,
+/// so phones kept them, and on Adreno GPUs they throw away good indirect
+/// draws: every alpha-blended mesh (the walls, the lattice) vanished while
+/// opaque ones drew (bevyengine/bevy#26405). DX12 needs them, so Windows
+/// keeps them. `WGPU_VALIDATION_INDIRECT_CALL=1` turns them back on.
+fn render_plugin() -> RenderPlugin {
+    let mut wgpu = WgpuSettings::default();
+    if !cfg!(target_os = "windows") {
+        wgpu.instance_flags =
+            (wgpu.instance_flags - InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
+    }
+    RenderPlugin {
+        render_creation: wgpu.into(),
+        ..default()
     }
 }
 
