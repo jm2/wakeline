@@ -4,8 +4,8 @@
 //! cool key light, a blue fill and a navy ambient. Walls are translucent
 //! ribbons in the rider's colour with a bright top edge for the bloom.
 //!
-//! Riders are hovering darts with an emitter fin their wall streams from
-//! (see [`crate::rider`]).
+//! Riders are uniwheels as tall as their walls, which they roll out from
+//! the wheel's centre (see [`crate::rider`]).
 //!
 //! Coordinates: cell (x, y) is world (x, 0, y), north towards -z. Models
 //! face -z, their front at the origin (the point the sim moves).
@@ -45,7 +45,20 @@ pub struct RiderModel {
     player: u16,
     yaw: f32,
     roll: f32,
+    /// The wheel's turning parts, and how far they've turned.
+    wheel: Entity,
+    turned: f32,
+    /// Where the rider was last frame, for how far it moved.
+    last: Option<Vec2>,
 }
+
+/// A rider's wheel, which turns about x as the rider moves.
+#[derive(Component)]
+pub struct Wheel;
+
+/// Wheels, apart from the riders and open walls whose transforms
+/// [`sync_riders`] also moves.
+type JustWheels = (With<Wheel>, Without<RiderModel>, Without<OpenWall>);
 
 #[derive(Component)]
 pub struct OpenWall(u16);
@@ -80,16 +93,20 @@ pub struct Kit {
     cube: Handle<Mesh>,
     ball: Handle<Mesh>,
     rider: rider::Meshes,
-    hull: Handle<StandardMaterial>,
     steel: Handle<StandardMaterial>,
+    /// The tyre and the pod's underside.
+    dark: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     lamp: Handle<StandardMaterial>,
     rim: Handle<StandardMaterial>,
     rim_top: Handle<StandardMaterial>,
-    /// Per player: wall body, wall top, trim.
+    /// Per player: wall body, wall top, trim, the pod's paint and the glow
+    /// on the floor.
     wall: Vec<Handle<StandardMaterial>>,
     top: Vec<Handle<StandardMaterial>>,
     trim: Vec<Handle<StandardMaterial>>,
+    paint: Vec<Handle<StandardMaterial>>,
+    pool: Vec<Handle<StandardMaterial>>,
 }
 
 #[derive(Resource, Default)]
@@ -153,12 +170,11 @@ pub fn setup_kit(
     let kit = Kit {
         cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         ball: meshes.add(Sphere::new(0.5).mesh().ico(2).expect("ico")),
-        rider: rider::Meshes::new(&mut meshes, WALL_H, WALL_T),
-        // Less metallic than the trims, so the facets catch the key light.
-        hull: metal(&mut mats, palette::STEEL, 0.55, 0.36),
+        rider: rider::Meshes::new(&mut meshes),
         steel: metal(&mut mats, palette::STEEL, 0.85, 0.32),
+        dark: metal(&mut mats, palette::DARKM, 0.3, 0.5),
         // Smoked glass with the cockpit's faint ice glow behind it, so the
-        // canopy reads against the hull.
+        // canopy reads against the pod.
         glass: mats.add(StandardMaterial {
             base_color: Color::srgba(0.10, 0.16, 0.30, 0.9),
             emissive: palette::glow(palette::ICE, 0.12),
@@ -188,6 +204,32 @@ pub fn setup_kit(
                 mats.add(StandardMaterial {
                     base_color: c,
                     emissive: palette::glow(c, 6.0),
+                    ..default()
+                })
+            })
+            .collect(),
+        // The rider's colour, painted on: faceted, so it catches the key
+        // light, with a faint glow so it holds its colour in shadow.
+        paint: team
+            .iter()
+            .map(|&c| {
+                mats.add(StandardMaterial {
+                    base_color: c,
+                    emissive: palette::glow(c, 0.14),
+                    metallic: 0.3,
+                    perceptual_roughness: 0.34,
+                    ..default()
+                })
+            })
+            .collect(),
+        // Added light: the pool's vertex colours fade it out to nothing.
+        pool: team
+            .iter()
+            .map(|&c| {
+                mats.add(StandardMaterial {
+                    base_color: c,
+                    alpha_mode: AlphaMode::Add,
+                    unlit: true,
                     ..default()
                 })
             })
@@ -446,6 +488,19 @@ fn spawn_rider(commands: &mut Commands, kit: &Kit, p: u16) -> Entity {
         )
     };
     let m = &kit.rider;
+    let wheel = commands
+        .spawn((
+            Transform::from_translation(rider::centre()),
+            Visibility::Inherited,
+            Wheel,
+        ))
+        .with_children(|c| {
+            c.spawn(part(&m.tyre, &kit.dark));
+            c.spawn(part(&m.rim, &kit.steel));
+            c.spawn((part(&m.tread, &kit.trim[i]), NotShadowCaster));
+            c.spawn((part(&m.sidewalls, &kit.trim[i]), NotShadowCaster));
+        })
+        .id();
     commands
         .spawn((
             Transform::default(),
@@ -454,20 +509,21 @@ fn spawn_rider(commands: &mut Commands, kit: &Kit, p: u16) -> Entity {
                 player: p,
                 yaw: 0.0,
                 roll: 0.0,
+                wheel,
+                turned: 0.0,
+                last: None,
             },
             OnArena,
         ))
         .with_children(|c| {
-            c.spawn(part(&m.hull, &kit.hull));
+            c.spawn(part(&m.pod, &kit.paint[i]));
+            c.spawn(part(&m.belly, &kit.dark));
             c.spawn(part(&m.canopy, &kit.glass));
-            // The fin is wall: the same glass, the same bright edge.
-            c.spawn((part(&m.fin, &kit.wall[i]), NotShadowCaster));
-            c.spawn((part(&m.fin_edge, &kit.top[i]), NotShadowCaster));
             c.spawn((part(&m.trim, &kit.trim[i]), NotShadowCaster));
-            c.spawn((part(&m.keel, &kit.trim[i]), NotShadowCaster));
-            c.spawn((part(&m.stern, &kit.trim[i]), NotShadowCaster));
             c.spawn((part(&m.lamps, &kit.lamp), NotShadowCaster));
+            c.spawn((part(&m.pool, &kit.pool[i]), NotShadowCaster));
         })
+        .add_child(wheel)
         .id()
 }
 
@@ -556,6 +612,7 @@ pub fn sync_riders(
     mut mats: ResMut<Assets<StandardMaterial>>,
     mut riders: Query<(&mut RiderModel, &mut Transform, &mut Visibility), Without<OpenWall>>,
     mut opens: Query<(&OpenWall, &mut Transform, &mut Visibility), Without<RiderModel>>,
+    mut wheels: Query<&mut Transform, JustWheels>,
 ) {
     let Some(w) = s.world() else { return };
     let dt = time.delta_secs().min(0.1);
@@ -593,6 +650,16 @@ pub fn sync_riders(
         r.roll += (lean - r.roll) * (1.0 - (-dt / 0.05).exp());
         tf.translation = Vec3::new(pos.x, 0.0, pos.y);
         tf.rotation = Quat::from_rotation_y(-r.yaw) * Quat::from_rotation_z(r.roll);
+        // The wheel turns with how far the rider moved (none in the
+        // countdown), forwards: its top towards -z.
+        let moved = r.last.map_or(0.0, |last| (pos - last).length());
+        r.last = Some(pos);
+        if dt > 0.0 {
+            r.turned = (r.turned - rider::spin(moved / dt, dt)).rem_euclid(std::f32::consts::TAU);
+        }
+        if let Ok(mut wheel) = wheels.get_mut(r.wheel) {
+            wheel.rotation = Quat::from_rotation_x(r.turned);
+        }
     }
     for (o, mut tf, mut vis) in &mut opens {
         let Some(c) = w.cycles.get(usize::from(o.0)) else {

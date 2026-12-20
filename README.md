@@ -11,12 +11,12 @@ version 3 or later.
 <!-- Rendered with Mesa's software Vulkan (lavapipe), so the race ran at a
      few frames a second, and runs differ: a rerun shows another moment.
        wakeline --menu --screenshot menu.png --after 8 --res 1920x1080
-       wakeline --bots 7 --seed 8 --arena 96 --trail 0 --camera high
-                --screenshot race.png --after 6 --res 1920x1080
+       wakeline --bots 7 --seed 7 --arena 96 --trail 0 --camera high
+                --screenshot race.png --after 5 --res 1920x1080
      then each: magick X.png -quality 92 -define webp:method=6 X.webp -->
 <p align="center">
   <img src="docs/images/main-menu.webp" width="49%" alt="The main menu: the Wakeline title and the menu, Quick race, Host LAN game, Join LAN game, Settings and Quit, on the left, over a slowly turning arena where bots' walls of light cross the grid.">
-  <img src="docs/images/eight-rider-race.webp" width="49%" alt="An eight-rider race from the high camera, behind the player's orange rider as it grinds along a pink wall at speed 59.4. Green, pink, purple and red walls fold across the arena ahead; the standings are at the top left and the speed, rubber and brake gauges at the bottom.">
+  <img src="docs/images/eight-rider-race.webp" width="49%" alt="An eight-rider race from the high camera, behind the player's orange uniwheel, seen edge-on as it grinds along a cyan wall at speed 42.4. Ahead, the cyan rider's wheel shows side-on at the head of its wall, and pink, green and purple walls fold across the arena; the standings are at the top left and the speed, rubber and brake gauges at the bottom.">
 </p>
 
 > **Status: early development (0.1.0).** The rules, bots, LAN play and the
@@ -56,8 +56,9 @@ version 3 or later.
 - **Menus and art in the style of
   [nodewright](https://github.com/jm2/nodewright)**: a dark floor with a
   steel lattice, glowing translucent walls, a monospace UI, and synthesised
-  sounds. Riders are faceted hovering darts whose wall streams off a tail
-  fin. A live bot match plays behind the main menu.
+  sounds. Each rider is a uniwheel as tall as its wall, with a pod riding
+  inside, and lays its wall from the wheel's centre. A live bot match plays
+  behind the main menu.
 
 ## Building
 

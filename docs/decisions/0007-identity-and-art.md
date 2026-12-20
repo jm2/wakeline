@@ -1,6 +1,7 @@
 # 0007: An original identity in nodewright's style
 
-Status: accepted, 2026-12-15
+Status: accepted, 2026-12-15. The rider's design is superseded by
+[0014](0014-uniwheel-rider.md).
 
 ## Context
 

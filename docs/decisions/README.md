@@ -19,3 +19,4 @@ rewrite history.
 | [0011](0011-phones-as-hosts.md) | Pausing a game a phone hosts |
 | [0012](0012-reconnecting.md) | Getting back in after a dropped connection |
 | [0013](0013-hostile-peers.md) | Limits for hostile peers on the LAN |
+| [0014](0014-uniwheel-rider.md) | The rider is a uniwheel as tall as its wall |
