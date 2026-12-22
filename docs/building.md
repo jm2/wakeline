@@ -305,7 +305,11 @@ On Android:
   say a phone may run slowly. It's a warning, not a limit.
 - Back works as Esc. Text fields bring up the on-screen keyboard; tapping
   the field again finishes it.
-- Phones are always full screen, so Settings has no Fullscreen row.
+- Phones are always full screen, so Settings has no Fullscreen row. Where
+  Android runs the game in a window (a laptop, or a tablet's desktop mode),
+  Alt+Enter asks the system for fullscreen, and again for the window back.
+  That needs Android 14 or later, and Android only goes back to a window
+  that Alt+Enter left.
 - A game the app hosts (solo or LAN) pauses while the app is in the
   background, for everyone in it (ADR 0011): no time passes, the other
   riders see why, and their turns are refused until it's back.

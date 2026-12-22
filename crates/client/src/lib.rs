@@ -614,13 +614,23 @@ fn window_mode(s: &Settings) -> WindowMode {
 
 /// Alt+Enter: into or out of fullscreen, anywhere in the game. It flips
 /// the saved setting, so the Settings page agrees and it's remembered.
+#[cfg(not(target_os = "android"))]
 fn fullscreen_shortcut(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
-    // Phones are always full screen.
-    if cfg!(target_os = "android") || !alt_enter(&keys) {
-        return;
+    if alt_enter(&keys) {
+        settings.fullscreen = !settings.fullscreen;
+        settings.save();
     }
-    settings.fullscreen = !settings.fullscreen;
-    settings.save();
+}
+
+/// Alt+Enter where Android runs the game in a window, as on a laptop. How
+/// it's shown there is the system's to keep, not a setting of ours.
+#[cfg(target_os = "android")]
+fn fullscreen_shortcut(keys: Res<ButtonInput<KeyCode>>) {
+    if alt_enter(&keys)
+        && let Err(e) = android::toggle_fullscreen()
+    {
+        warn!("Couldn't switch fullscreen: {e}");
+    }
 }
 
 /// Enter pressed this frame with Alt held.

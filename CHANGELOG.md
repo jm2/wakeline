@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.1] - 2026-12-21
 
+### Added
+
+- Alt+Enter on Android 14 and later: a game running in a window, as on a
+  laptop, goes full screen, and back to the window.
+
 ### Fixed
 
 - The walls, the floor's grid lines and the glow under each rider were missing
