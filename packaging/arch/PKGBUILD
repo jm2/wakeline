@@ -2,7 +2,7 @@
 # Arch Linux package (release.yml). Sources: scripts/dist.sh's tarball and the
 # licence notices (scripts/notices.sh), copied beside this file.
 pkgname=wakeline
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Arena racing on a grid of light, over the LAN"
 arch=(x86_64 aarch64)

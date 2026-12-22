@@ -6,7 +6,7 @@ members = ["crates/sim", "crates/ai", "crates/proto", "crates/net", "crates/clie
 default-members = ["crates/sim", "crates/ai", "crates/proto", "crates/net", "crates/client", "crates/tools"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.97.1"
 license = "GPL-3.0-or-later"

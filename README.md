@@ -19,7 +19,7 @@ version 3 or later.
   <img src="docs/images/eight-rider-race.webp" width="49%" alt="An eight-rider race from the high camera, behind the player's orange uniwheel, seen edge-on as it grinds along a cyan wall at speed 42.4. Ahead, the cyan rider's wheel shows side-on at the head of its wall, and pink, green and purple walls fold across the arena; the standings are at the top left and the speed, rubber and brake gauges at the bottom.">
 </p>
 
-> **Status: early development (0.1.0).** The rules, bots, LAN play and the
+> **Status: early development (0.1.1).** The rules, bots, LAN play and the
 > menus work. The numbers in the ruleset have been tuned against bots but
 > not yet against real players.
 

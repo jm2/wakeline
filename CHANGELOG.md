@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
+### Fixed
+
+- The walls, the floor's grid lines and the glow under each rider were missing
+  on phones with an Adreno 8xx GPU, such as those with a Snapdragon 8 Elite.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
@@ -30,5 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks every match it is sent before following it. Names and other text
   from the network are cleaned before they are shown.
 
-[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/jm2/wakeline/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jm2/wakeline/releases/tag/v0.1.0
