@@ -34,10 +34,11 @@ use bevy::input::keyboard::Key;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-use bevy::render::RenderPlugin;
+use bevy::render::get_adreno_model;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
-use bevy::render::settings::{InstanceFlags, WgpuSettings};
+use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::view::NoIndirectDrawing;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::window::{AppLifecycle, WindowResolution};
 use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
@@ -320,7 +321,7 @@ pub fn run(cli: Launch) {
             ..default()
         }
     };
-    let mut plugins = DefaultPlugins.set(window).set(render_plugin()).build();
+    let mut plugins = DefaultPlugins.set(window).build();
     if !cli.settings.pipelined {
         // Simulate, draw and present in the same frame: one frame less
         // between a key press and the picture that shows it.
@@ -662,28 +663,23 @@ fn apply_settings(
     }
 }
 
-/// Bevy's renderer settings, less wgpu's checks on indirect draws away from
-/// Windows. Release builds of Bevy drop those checks only when DX12 can't be
-/// picked, but its default list of backends names DX12 on every platform,
-/// so phones kept them, and on Adreno GPUs they throw away good indirect
-/// draws: every alpha-blended mesh (the walls, the lattice) vanished while
-/// opaque ones drew (bevyengine/bevy#26405). DX12 needs them, so Windows
-/// keeps them. `WGPU_VALIDATION_INDIRECT_CALL=1` turns them back on.
-fn render_plugin() -> RenderPlugin {
-    let mut wgpu = WgpuSettings::default();
-    if !cfg!(target_os = "windows") {
-        wgpu.instance_flags =
-            (wgpu.instance_flags - InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
-    }
-    RenderPlugin {
-        render_creation: wgpu.into(),
-        ..default()
-    }
+/// Whether this phone's GPU loses the draws Bevy makes for alpha-blended
+/// meshes. wgpu checks those draws' arguments on the GPU first, and Adreno
+/// 8xx phones on Qualcomm's driver come out of that with nothing to draw:
+/// the walls and the lattice vanished while opaque meshes, whose draws wgpu
+/// doesn't check, were fine (bevyengine/bevy#26405). Kept to the family seen
+/// to do it, as not every Adreno does.
+///
+/// `adreno` is [`get_adreno_model`]'s answer: nothing off Android, on other
+/// GPUs and on Mesa's driver, and 0 for a name like X1-85.
+fn loses_blended_draws(adreno: Option<u32>) -> bool {
+    adreno.is_some_and(|model| (800..900).contains(&model))
 }
 
 fn spawn_camera(
     mut commands: Commands,
     settings: Res<Settings>,
+    gpu: Res<RenderAdapterInfo>,
     shot: Option<ResMut<Shot>>,
     mut images: ResMut<Assets<Image>>,
 ) {
@@ -738,6 +734,10 @@ fn spawn_camera(
     }
     if !settings.bloom {
         cam.remove::<Bloom>();
+    }
+    if loses_blended_draws(get_adreno_model(&gpu)) {
+        info!("{}: drawing directly, as it loses indirect draws", gpu.name);
+        cam.insert(NoIndirectDrawing);
     }
     let id = cam.id();
     commands.insert_resource(hud::UiCamera(id));
@@ -794,6 +794,16 @@ fn take_screenshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_adreno_8xx_phones_draw_directly() {
+        for model in [830, 840] {
+            assert!(loses_blended_draws(Some(model)), "Adreno {model}");
+        }
+        assert!(!loses_blended_draws(None), "not Android, or not Adreno");
+        assert!(!loses_blended_draws(Some(0)), "named, like X1-85");
+        assert!(!loses_blended_draws(Some(740)), "not reported");
+    }
 
     #[test]
     fn alt_enter_needs_both_keys_and_a_fresh_enter() {
