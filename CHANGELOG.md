@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.1] - 2026-12-21
+## [0.1.1] - 2026-12-22
 
 ### Added
 
@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The walls, the floor's grid lines and the glow under each rider were missing
   on phones with an Adreno 8xx GPU, such as those with a Snapdragon 8 Elite.
+- Wakes and 3D meshes flickered on Intel GPUs using Mesa's Vulkan driver.
 
 ## [0.1.0] - 2026-12-19
 

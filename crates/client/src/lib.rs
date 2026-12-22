@@ -31,15 +31,16 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::InputSystems;
 use bevy::input::keyboard::Key;
-use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::pbr::{DistanceFog, FogFalloff, PbrPlugin};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-use bevy::render::get_adreno_model;
+use bevy::render::batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport};
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy::render::view::NoIndirectDrawing;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
+use bevy::render::{RenderApp, RenderStartup, get_adreno_model, init_gpu_resource};
 use bevy::window::{AppLifecycle, WindowResolution};
 use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use bevy::winit::WinitPlugin;
@@ -321,7 +322,9 @@ pub fn run(cli: Launch) {
             ..default()
         }
     };
-    let mut plugins = DefaultPlugins.set(window).build();
+    let mut plugins = DefaultPlugins
+        .set(window)
+        .add_before::<PbrPlugin>(CpuMeshPreprocessingWorkaround);
     if !cli.settings.pipelined {
         // Simulate, draw and present in the same frame: one frame less
         // between a key press and the picture that shows it.
@@ -686,6 +689,55 @@ fn loses_blended_draws(adreno: Option<u32>) -> bool {
     adreno.is_some_and(|model| (800..900).contains(&model))
 }
 
+const INTEL_VENDOR_ID: u32 = 0x8086;
+
+/// Whether this GPU flickers under Bevy's GPU mesh preprocessing. Intel GPUs
+/// on Mesa's ANV driver (seen on an Alder Lake-U Iris Xe, Mesa 26.2.6) flicker
+/// meshes and overlapping wakes with GPU preprocessing on
+/// (bevyengine/bevy#22202, bevyengine/bevy#21739), and render cleanly when
+/// mesh instances are built on the CPU instead.
+fn flickers_gpu_preprocessing(vendor: u32, driver: &str, driver_info: &str) -> bool {
+    vendor == INTEL_VENDOR_ID && (driver.contains("Mesa") || driver_info.contains("Mesa"))
+}
+
+/// Forces CPU mesh preprocessing on GPUs where GPU preprocessing flickers.
+/// Must finish after `RenderPlugin` (so [`RenderAdapterInfo`] is present) and
+/// before [`PbrPlugin`] (so `MeshRenderPlugin` and `GpuMeshPreprocessPlugin`
+/// both see [`GpuPreprocessingMode::None`]); also re-applies in
+/// [`RenderStartup`] after `BatchingPlugin`'s [`init_gpu_resource`] so startup
+/// and render-device recovery don't restore GPU culling.
+struct CpuMeshPreprocessingWorkaround;
+
+impl Plugin for CpuMeshPreprocessingWorkaround {
+    fn build(&self, _app: &mut App) {}
+
+    fn finish(&self, app: &mut App) {
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        let Some(gpu) = render_app.world().get_resource::<RenderAdapterInfo>() else {
+            return;
+        };
+        if !flickers_gpu_preprocessing(gpu.vendor, &gpu.driver, &gpu.driver_info) {
+            return;
+        }
+        info!(
+            "{} ({}): disabling GPU mesh preprocessing",
+            gpu.name, gpu.driver_info
+        );
+        render_app.insert_resource(GpuPreprocessingSupport {
+            max_supported_mode: GpuPreprocessingMode::None,
+        });
+        render_app.add_systems(
+            RenderStartup,
+            (|mut support: ResMut<GpuPreprocessingSupport>| {
+                support.max_supported_mode = GpuPreprocessingMode::None;
+            })
+            .after(init_gpu_resource::<GpuPreprocessingSupport>),
+        );
+    }
+}
+
 fn spawn_camera(
     mut commands: Commands,
     settings: Res<Settings>,
@@ -813,6 +865,36 @@ mod tests {
         assert!(!loses_blended_draws(None), "not Android, or not Adreno");
         assert!(!loses_blended_draws(Some(0)), "named, like X1-85");
         assert!(!loses_blended_draws(Some(740)), "not reported");
+    }
+
+    #[test]
+    fn only_intel_mesa_disables_gpu_preprocessing() {
+        assert!(flickers_gpu_preprocessing(
+            INTEL_VENDOR_ID,
+            "Intel open-source Mesa driver",
+            "Mesa 26.2.6 (git-9e05047537)",
+        ));
+        assert!(flickers_gpu_preprocessing(
+            INTEL_VENDOR_ID,
+            "anv",
+            "Mesa 25.0.0",
+        ));
+        assert!(!flickers_gpu_preprocessing(
+            INTEL_VENDOR_ID,
+            "Intel Corporation",
+            "101.6078",
+        ));
+        for (vendor, driver, info) in [
+            (0x5143, "Qualcomm Technologies Inc.", "512.762.0"),
+            (0x5143, "turnip", "Mesa 26.2.6"),
+            (0x1002, "radv", "Mesa 26.2.6"),
+            (0x10005, "llvmpipe", "Mesa 26.2.6 (LLVM 20.1.2)"),
+        ] {
+            assert!(
+                !flickers_gpu_preprocessing(vendor, driver, info),
+                "{vendor:#x} {driver} ({info})"
+            );
+        }
     }
 
     #[test]
