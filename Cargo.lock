@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "ai"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "sim",
 ]
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ai",
  "bevy",
@@ -4086,7 +4086,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ai",
  "if-addrs 0.16.0",
@@ -4917,7 +4917,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ai",
  "postcard",
@@ -5440,7 +5440,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sim"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
 ]
@@ -5913,7 +5913,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tools"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ai",
  "sim",
@@ -6174,7 +6174,7 @@ dependencies = [
 
 [[package]]
 name = "wakeline-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bevy",
  "client",

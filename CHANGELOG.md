@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-23
+
+### Added
+
+- Anti-aliasing (4× MSAA) toggle in Settings and `--no-msaa` on the command
+  line, taking effect live so high-resolution and integrated GPUs can trade
+  edge smoothing for frame rate.
+
+### Fixed
+
+- Fullscreen on Android now hides the system bars and desktop dock/taskbar and
+  extends to the edges of the display.
+- Quitting or closing the window on Android now removes the task from desktop
+  taskbars and exits the process cleanly so subsequent launches start a fresh
+  process instead of failing in a cached process.
+- Reduced shadow-pass overhead on Android (two shadow cascades and skipping
+  shadow casting on the floor and void planes).
+
 ## [0.1.1] - 2026-12-22
 
 ### Added
@@ -43,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks every match it is sent before following it. Names and other text
   from the network are cleaned before they are shown.
 
-[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/jm2/wakeline/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jm2/wakeline/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jm2/wakeline/releases/tag/v0.1.0
