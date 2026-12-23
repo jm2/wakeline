@@ -76,6 +76,7 @@ pub struct Settings {
     pub camera: CamMode,
     pub bloom: bool,
     pub shadows: bool,
+    pub msaa: bool,
     pub pacing: Pacing,
     pub fullscreen: bool,
     /// Bevy's pipelined rendering: more frames per second for one more
@@ -138,6 +139,7 @@ impl Default for Settings {
             camera: CamMode::Chase,
             bloom: true,
             shadows: true,
+            msaa: true,
             pacing: Pacing::Smooth,
             fullscreen: false,
             pipelined: false,
@@ -225,6 +227,7 @@ impl Settings {
                 }
                 "bloom" => s.bloom = flag,
                 "shadows" => s.shadows = flag,
+                "msaa" => s.msaa = flag,
                 "pacing" => {
                     s.pacing = Pacing::ALL
                         .into_iter()
@@ -264,12 +267,13 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "# Wakeline settings\nname = {}\nvolume = {}\ncamera = {}\nbloom = {}\nshadows = {}\npacing = {}\nfullscreen = {}\npipelined = {}\nbots = {}\nlevel = {}\narena = {}\nmode = {}\nrounds = {}\npoints_rounds = {}\nminutes = {}\nkills = {}\ntrail = {}\nhumans = {}\nhost_bots = {}\naddress = {}\n",
+            "# Wakeline settings\nname = {}\nvolume = {}\ncamera = {}\nbloom = {}\nshadows = {}\nmsaa = {}\npacing = {}\nfullscreen = {}\npipelined = {}\nbots = {}\nlevel = {}\narena = {}\nmode = {}\nrounds = {}\npoints_rounds = {}\nminutes = {}\nkills = {}\ntrail = {}\nhumans = {}\nhost_bots = {}\naddress = {}\n",
             self.name,
             self.volume,
             self.camera.key(),
             self.bloom,
             self.shadows,
+            self.msaa,
             self.pacing.key(),
             self.fullscreen,
             self.pipelined,
@@ -315,6 +319,7 @@ mod tests {
             name: "Ada".into(),
             volume: 3,
             camera: CamMode::Overhead,
+            msaa: false,
             pacing: Pacing::Uncapped,
             bots: 7,
             level: ai::Level::Hard,

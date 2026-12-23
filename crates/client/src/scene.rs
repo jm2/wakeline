@@ -239,7 +239,9 @@ pub fn setup_kit(
 
     // Nodewright's two-light setup: a cool key from the left with shadows,
     // a blue fill from the right, and a faint navy ambient.
-    commands.spawn((
+    // On Android (phones and laptops), two shadow cascades halve shadow-pass
+    // draw calls and VRAM while keeping riders sharp.
+    let mut key = commands.spawn((
         DirectionalLight {
             color: Color::srgb(0.86, 0.9, 1.0),
             illuminance: 3200.0,
@@ -249,6 +251,17 @@ pub fn setup_kit(
         Transform::from_xyz(-8.0, 7.5, 1.0).looking_at(Vec3::ZERO, Vec3::Y),
         KeyLight,
     ));
+    if cfg!(target_os = "android") {
+        key.insert(
+            bevy::light::CascadeShadowConfigBuilder {
+                num_cascades: 2,
+                first_cascade_far_bound: 18.0,
+                maximum_distance: 120.0,
+                ..default()
+            }
+            .build(),
+        );
+    }
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(0.35, 0.6, 1.0),
@@ -350,6 +363,7 @@ fn spawn_floor(
             ..default()
         })),
         Transform::from_translation(mid - Vec3::Y * 0.02),
+        NotShadowCaster,
         OnArena,
     ));
     // The floor: dark and a little glossy.
@@ -363,6 +377,7 @@ fn spawn_floor(
             ..default()
         })),
         Transform::from_translation(mid),
+        NotShadowCaster,
         OnArena,
     ));
     // The lattice: a fine line every 4 cells, a brighter one every 16.

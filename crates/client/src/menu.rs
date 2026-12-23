@@ -95,6 +95,7 @@ enum Item {
     Camera,
     Bloom,
     Shadows,
+    Msaa,
     Pacing,
     Fullscreen,
     Pipelined,
@@ -122,7 +123,7 @@ impl Item {
         match self {
             Bots | Level | Arena | GameMode | Rounds | PointsRounds | Minutes | Kills | Trail
             | Humans | HostBots | Volume | Camera | Pacing => Kind::Stepper,
-            Bloom | Shadows | Fullscreen | Pipelined => Kind::Toggle,
+            Bloom | Shadows | Msaa | Fullscreen | Pipelined => Kind::Toggle,
             Name | Address => Kind::Field,
             _ => Kind::Action,
         }
@@ -273,10 +274,10 @@ fn items(page: Page, m: &Menu, game: Game) -> Vec<Item> {
             .collect(),
         // Phones are always full screen.
         Page::Settings if touch_ui() => vec![
-            Name, Volume, Camera, Bloom, Shadows, Pacing, Pipelined, Back,
+            Name, Volume, Camera, Bloom, Shadows, Msaa, Pacing, Pipelined, Back,
         ],
         Page::Settings => vec![
-            Name, Volume, Camera, Bloom, Shadows, Pacing, Fullscreen, Pipelined, Back,
+            Name, Volume, Camera, Bloom, Shadows, Msaa, Pacing, Fullscreen, Pipelined, Back,
         ],
         Page::Paused => vec![Resume, Camera, MainMenu, Quit],
         Page::Result => vec![MainMenu, Quit],
@@ -307,6 +308,7 @@ fn label(item: Item, m: &Menu) -> String {
         Camera => "Camera".into(),
         Bloom => "Glow".into(),
         Shadows => "Shadows".into(),
+        Msaa => "Anti-aliasing".into(),
         Pacing => "Frame pacing".into(),
         Fullscreen => "Fullscreen".into(),
         Pipelined => "Render pipelining".into(),
@@ -405,6 +407,7 @@ fn value(item: Item, s: &Settings, m: &Menu, editing: bool, blink: bool) -> Opti
         Item::Camera => s.camera.name().into(),
         Item::Bloom => on(s.bloom),
         Item::Shadows => on(s.shadows),
+        Item::Msaa => on(s.msaa),
         Item::Pacing => s.pacing.name().into(),
         Item::Fullscreen => on(s.fullscreen),
         Item::Pipelined => on(s.pipelined),
@@ -473,6 +476,7 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
         Camera => "Chase rides low behind you, High chase sees more of the field, Overhead looks straight down. C changes it while you ride.".into(),
         Bloom => "The glow around walls and lights. Turn it off for speed.".into(),
         Shadows => "Shadows from the key light. Turn them off for speed on older hardware.".into(),
+        Msaa => "Smooths jagged edges (4x MSAA). Turn it off for speed on high-resolution or integrated GPUs.".into(),
         Pacing => match s.pacing {
             crate::settings::Pacing::Uncapped => "Every frame shows the moment it's done: the lowest latency, with some tearing.",
             crate::settings::Pacing::Smooth => "Draws as fast as it can and shows the newest frame at each refresh: low latency without tearing.",
@@ -1468,6 +1472,7 @@ pub fn act(
             Item::Pacing => s.pacing = cycle(&Pacing::ALL, s.pacing, d),
             Item::Bloom => s.bloom = !s.bloom,
             Item::Shadows => s.shadows = !s.shadows,
+            Item::Msaa => s.msaa = !s.msaa,
             Item::Fullscreen => s.fullscreen = !s.fullscreen,
             Item::Pipelined => s.pipelined = !s.pipelined,
             Item::Name | Item::Address => menu.editing = true,
