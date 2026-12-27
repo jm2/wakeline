@@ -120,8 +120,9 @@ pub struct SceneState {
     floor: Option<u32>,
     riders: Vec<Entity>,
     opens: Vec<Entity>,
-    /// How lit each player's walls are (1 riding, fading once out).
-    lit: Vec<f32>,
+    /// How lit each player's walls are (`None` until synced for this session,
+    /// `Some(1.0)` riding, fading once out).
+    lit: Vec<Option<f32>>,
 }
 
 fn metal(
@@ -160,82 +161,87 @@ fn wall_top(c: Color, lit: f32) -> StandardMaterial {
     }
 }
 
+impl Kit {
+    fn new(meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>) -> Self {
+        let team: Vec<Color> = (0..PLAYERS as u16).map(palette::team).collect();
+        Kit {
+            cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+            ball: meshes.add(Sphere::new(0.5).mesh().ico(2).expect("ico")),
+            rider: rider::Meshes::new(meshes),
+            steel: metal(mats, palette::STEEL, 0.85, 0.32),
+            dark: metal(mats, palette::DARKM, 0.3, 0.5),
+            // Smoked glass with the cockpit's faint ice glow behind it, so the
+            // canopy reads against the pod.
+            glass: mats.add(StandardMaterial {
+                base_color: Color::srgba(0.10, 0.16, 0.30, 0.9),
+                emissive: palette::glow(palette::ICE, 0.12),
+                metallic: 0.1,
+                perceptual_roughness: 0.06,
+                reflectance: 0.9,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            }),
+            lamp: mats.add(StandardMaterial {
+                base_color: palette::ICE,
+                emissive: palette::glow(palette::ICE, 10.0),
+                ..default()
+            }),
+            rim: metal(mats, palette::STEEL2, 0.8, 0.38),
+            rim_top: mats.add(StandardMaterial {
+                base_color: palette::ICE,
+                emissive: palette::glow(palette::ICE, 2.2),
+                unlit: true,
+                ..default()
+            }),
+            wall: team.iter().map(|&c| mats.add(wall_body(c, 1.0))).collect(),
+            top: team.iter().map(|&c| mats.add(wall_top(c, 1.0))).collect(),
+            trim: team
+                .iter()
+                .map(|&c| {
+                    mats.add(StandardMaterial {
+                        base_color: c,
+                        emissive: palette::glow(c, 6.0),
+                        ..default()
+                    })
+                })
+                .collect(),
+            // The rider's colour, painted on: faceted, so it catches the key
+            // light, with a faint glow so it holds its colour in shadow.
+            paint: team
+                .iter()
+                .map(|&c| {
+                    mats.add(StandardMaterial {
+                        base_color: c,
+                        emissive: palette::glow(c, 0.14),
+                        metallic: 0.3,
+                        perceptual_roughness: 0.34,
+                        ..default()
+                    })
+                })
+                .collect(),
+            // Added light: the pool's vertex colours fade it out to nothing.
+            pool: team
+                .iter()
+                .map(|&c| {
+                    mats.add(StandardMaterial {
+                        base_color: c,
+                        alpha_mode: AlphaMode::Add,
+                        unlit: true,
+                        ..default()
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
 pub fn setup_kit(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     settings: Res<Settings>,
 ) {
-    let team: Vec<Color> = (0..PLAYERS as u16).map(palette::team).collect();
-    let kit = Kit {
-        cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        ball: meshes.add(Sphere::new(0.5).mesh().ico(2).expect("ico")),
-        rider: rider::Meshes::new(&mut meshes),
-        steel: metal(&mut mats, palette::STEEL, 0.85, 0.32),
-        dark: metal(&mut mats, palette::DARKM, 0.3, 0.5),
-        // Smoked glass with the cockpit's faint ice glow behind it, so the
-        // canopy reads against the pod.
-        glass: mats.add(StandardMaterial {
-            base_color: Color::srgba(0.10, 0.16, 0.30, 0.9),
-            emissive: palette::glow(palette::ICE, 0.12),
-            metallic: 0.1,
-            perceptual_roughness: 0.06,
-            reflectance: 0.9,
-            alpha_mode: AlphaMode::Blend,
-            ..default()
-        }),
-        lamp: mats.add(StandardMaterial {
-            base_color: palette::ICE,
-            emissive: palette::glow(palette::ICE, 10.0),
-            ..default()
-        }),
-        rim: metal(&mut mats, palette::STEEL2, 0.8, 0.38),
-        rim_top: mats.add(StandardMaterial {
-            base_color: palette::ICE,
-            emissive: palette::glow(palette::ICE, 2.2),
-            unlit: true,
-            ..default()
-        }),
-        wall: team.iter().map(|&c| mats.add(wall_body(c, 1.0))).collect(),
-        top: team.iter().map(|&c| mats.add(wall_top(c, 1.0))).collect(),
-        trim: team
-            .iter()
-            .map(|&c| {
-                mats.add(StandardMaterial {
-                    base_color: c,
-                    emissive: palette::glow(c, 6.0),
-                    ..default()
-                })
-            })
-            .collect(),
-        // The rider's colour, painted on: faceted, so it catches the key
-        // light, with a faint glow so it holds its colour in shadow.
-        paint: team
-            .iter()
-            .map(|&c| {
-                mats.add(StandardMaterial {
-                    base_color: c,
-                    emissive: palette::glow(c, 0.14),
-                    metallic: 0.3,
-                    perceptual_roughness: 0.34,
-                    ..default()
-                })
-            })
-            .collect(),
-        // Added light: the pool's vertex colours fade it out to nothing.
-        pool: team
-            .iter()
-            .map(|&c| {
-                mats.add(StandardMaterial {
-                    base_color: c,
-                    alpha_mode: AlphaMode::Add,
-                    unlit: true,
-                    ..default()
-                })
-            })
-            .collect(),
-    };
-    commands.insert_resource(kit);
+    commands.insert_resource(Kit::new(&mut meshes, &mut mats));
 
     // Nodewright's two-light setup: a cool key from the left with shadows,
     // a blue fill from the right, and a faint navy ambient.
@@ -322,15 +328,35 @@ pub fn build_arena(
     old: Query<Entity, With<OnArena>>,
 ) {
     let Some(w) = s.world() else { return };
+    build_arena_for(
+        &mut commands,
+        &mut st,
+        w,
+        &kit,
+        &mut meshes,
+        &mut mats,
+        &old,
+    );
+}
+
+fn build_arena_for(
+    commands: &mut Commands,
+    st: &mut SceneState,
+    w: &sim::World,
+    kit: &Kit,
+    meshes: &mut Assets<Mesh>,
+    mats: &mut Assets<StandardMaterial>,
+    old: &Query<Entity, With<OnArena>>,
+) {
     let side = w.rules.arena;
     if st.arena != Some(side) {
-        clear(&mut commands, &mut st, &old);
+        clear(commands, st, old);
         st.arena = Some(side);
-        spawn_floor(&mut commands, &kit, &mut meshes, &mut mats, side as f32);
+        spawn_floor(commands, kit, meshes, mats, side as f32);
     }
     while st.riders.len() < w.cycles.len() {
         let p = st.riders.len() as u16;
-        let rider = spawn_rider(&mut commands, &kit, p);
+        let rider = spawn_rider(commands, kit, p);
         let open = commands
             .spawn((
                 Transform::default(),
@@ -338,11 +364,11 @@ pub fn build_arena(
                 OpenWall(p),
                 OnArena,
             ))
-            .with_children(|c| wall_parts(c, &kit, p))
+            .with_children(|c| wall_parts(c, kit, p))
             .id();
         st.riders.push(rider);
         st.opens.push(open);
-        st.lit.push(1.0);
+        st.lit.push(None);
     }
 }
 
@@ -631,8 +657,6 @@ pub fn sync_riders(
 ) {
     let Some(w) = s.world() else { return };
     let dt = time.delta_secs().min(0.1);
-    let hz = w.rules.tick_hz.max(1) as f32;
-    let linger = w.tuned().walls_linger;
     for (mut r, mut tf, mut vis) in &mut riders {
         let Some(c) = w.cycles.get(usize::from(r.player)) else {
             continue;
@@ -711,6 +735,17 @@ pub fn sync_riders(
     }
     // Walls light with their rider, dim once it's out, and fade away
     // before they fall.
+    sync_wall_lit(&mut st, &kit, &mut mats, w);
+}
+
+fn sync_wall_lit(
+    st: &mut SceneState,
+    kit: &Kit,
+    mats: &mut Assets<StandardMaterial>,
+    w: &sim::World,
+) {
+    let hz = w.rules.tick_hz.max(1) as f32;
+    let linger = w.tuned().walls_linger;
     for p in 0..st.lit.len().min(w.cycles.len()) {
         let c = &w.cycles[p];
         let lit = if c.alive {
@@ -721,8 +756,8 @@ pub fn sync_riders(
         } else {
             0.0
         };
-        if (st.lit[p] - lit).abs() > 0.01 {
-            st.lit[p] = lit;
+        if st.lit[p].is_none_or(|was| (was - lit).abs() > 0.01) {
+            st.lit[p] = Some(lit);
             let i = p % PLAYERS;
             let colour = palette::team(p as u16);
             if let Some(mut m) = mats.get_mut(&kit.wall[i]) {
@@ -854,6 +889,8 @@ pub fn animate(
 
 #[cfg(test)]
 mod tests {
+    use bevy::ecs::system::RunSystemOnce;
+
     use super::*;
 
     #[test]
@@ -866,5 +903,87 @@ mod tests {
         let along = t.rotation * Vec3::X;
         assert!(along.x.abs() < 1e-5 && along.z.abs() > 0.99);
         assert!((t.scale.x - (6.0 + WALL_T)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn new_session_restores_faded_wake_materials() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut mats = Assets::<StandardMaterial>::default();
+        let kit = Kit::new(&mut meshes, &mut mats);
+        let mut app = App::new();
+        app.insert_resource(meshes)
+            .insert_resource(mats)
+            .insert_resource(kit)
+            .insert_resource(SceneState::default());
+
+        // Session 1: rider 1 crashes and its shared wake materials fade to 0.
+        let mut w1 = sim::World::new(sim::Ruleset::default(), 2, 0);
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut st: ResMut<SceneState>,
+                      kit: Res<Kit>,
+                      mut meshes: ResMut<Assets<Mesh>>,
+                      mut mats: ResMut<Assets<StandardMaterial>>,
+                      old: Query<Entity, With<OnArena>>| {
+                    build_arena_for(
+                        &mut commands,
+                        &mut st,
+                        &w1,
+                        &kit,
+                        &mut meshes,
+                        &mut mats,
+                        &old,
+                    );
+                    sync_wall_lit(&mut st, &kit, &mut mats, &w1);
+                    w1.cycles[1].alive = false;
+                    w1.cycles[1].died = 0;
+                    w1.tick = w1.tuned().walls_linger + 1;
+                    sync_wall_lit(&mut st, &kit, &mut mats, &w1);
+                },
+            )
+            .unwrap();
+        {
+            let kit = app.world().resource::<Kit>();
+            let mats = app.world().resource::<Assets<StandardMaterial>>();
+            assert_eq!(mats.get(&kit.wall[1]).unwrap().base_color.alpha(), 0.0);
+            assert_eq!(mats.get(&kit.top[1]).unwrap().base_color.alpha(), 0.0);
+            assert!(mats.get(&kit.wall[0]).unwrap().base_color.alpha() > 0.3);
+        }
+
+        // Session 2: clear() wipes SceneState and build_arena_for rebuilds it
+        // while Kit's shared wall materials are still faded out.
+        let w2 = sim::World::new(sim::Ruleset::default(), 2, 0);
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut st: ResMut<SceneState>,
+                      kit: Res<Kit>,
+                      mut meshes: ResMut<Assets<Mesh>>,
+                      mut mats: ResMut<Assets<StandardMaterial>>,
+                      old: Query<Entity, With<OnArena>>| {
+                    clear(&mut commands, &mut st, &old);
+                    build_arena_for(
+                        &mut commands,
+                        &mut st,
+                        &w2,
+                        &kit,
+                        &mut meshes,
+                        &mut mats,
+                        &old,
+                    );
+                    sync_wall_lit(&mut st, &kit, &mut mats, &w2);
+                },
+            )
+            .unwrap();
+        let kit = app.world().resource::<Kit>();
+        let mats = app.world().resource::<Assets<StandardMaterial>>();
+        assert!((mats.get(&kit.wall[1]).unwrap().base_color.alpha() - 0.38).abs() < 1e-5);
+        assert!((mats.get(&kit.top[1]).unwrap().base_color.alpha() - 1.0).abs() < 1e-5);
+        assert_ne!(mats.get(&kit.top[1]).unwrap().emissive, LinearRgba::BLACK);
+        assert_eq!(
+            app.world().resource::<SceneState>().lit,
+            vec![Some(1.0), Some(1.0)]
+        );
     }
 }

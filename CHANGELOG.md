@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting a new race or restarting the menu backdrop after riders had crashed
+  no longer leaves those riders' wake colors invisible until their next round.
+
 ## [0.1.2] - 2026-12-23
 
 ### Added
