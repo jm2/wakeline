@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The build containers the release workflow runs in are pinned by digest
+# (scripts/container-pins.py): daily, compare each pinned tag against its
+# registry and keep one issue open while a tag has moved, so the pins don't
+# go stale (as Transom's Bundled libraries workflow does).
+name: Pinned build containers
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-pins
+  cancel-in-progress: false
+
+jobs:
+  containers:
+    name: Check the pinned build containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pins with their tags, and open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          status=0
+          python3 -I scripts/container-pins.py --check > report.md || status=$?
+          cat report.md
+          cat > intro.md <<'EOF'
+          A tag that CI or the release pins a build container to now points at a new image
+          (usually a rebuild with updates). Look at what changed if it matters, then run
+          `scripts/container-pins.py --update`, which re-pins every moved tag to its current
+          digest, and open a pull request with the result.
+          EOF
+          # 0: no changes; 3: changes; anything else (2: a registry couldn't be
+          # queried, 1: the script failed) fails the job and leaves the issue alone.
+          scripts/sync-report-issue.sh \
+            "Pinned build containers moved: update the digests" "$status" report.md intro.md

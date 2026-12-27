@@ -413,10 +413,10 @@ added to the repository separately.
   (`scripts/test_workflows.py`: actions pinned by commit, containers by
   digest, no checkout keeps its token, every job has a timeout), and
   `bash -n` over the shell scripts.
-- **Licences:** cargo-deny (`deny.toml`) checks that every dependency's
-  licence is on the same list as `packaging/about.toml`, and that every
-  crate comes from crates.io. A second, non-blocking job reports security
-  advisories.
+- **Licences and advisories:** cargo-deny (`deny.toml`) checks that every
+  dependency's licence is on the same list as `packaging/about.toml`, that
+  every crate comes from crates.io, and that none has a RustSec advisory or
+  has been yanked.
 - **Windows:** a `cargo check` of both binaries against the MinGW target.
 - **Android:** `scripts/build-android.sh --profile release --debug-key`
   with the runner's newest NDK: the fat APK for phones (arm64) and x86_64
@@ -428,8 +428,13 @@ added to the repository separately.
 
 `.github/workflows/advisories.yml` checks main's `Cargo.lock` and the
 latest release's against the RustSec advisory database every day.
+`.github/workflows/container-pins.yml` checks the digest-pinned build
+containers every day (`scripts/container-pins.py --check`; `--update`
+re-pins) and keeps an issue open while a tag has moved.
 `.github/dependabot.yml` proposes updates to the pinned actions and the
-crates, a week after each is released.
+crates, a week after each is released; `.github/workflows/dependabot-automerge.yml`
+enables auto-merge for clean Cargo semver-patch PRs once the required CI
+checks pass (GitHub Actions updates always wait for review).
 
 `.github/workflows/release.yml` builds releases ([Releases](#releases)).
 

@@ -51,14 +51,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          # No release yet: nothing of the kind to check.
-          count="$(gh api "repos/$REPOSITORY/releases?per_page=1" --jq 'map(select(.draft | not)) | length')"
-          if [[ "$count" == 0 ]]; then
-            echo "::notice::no published release yet"
+          # The latest published release; none yet is not an error.
+          if ! tag="$(gh api "repos/$REPOSITORY/releases?per_page=100" \
+                --jq '[.[] | select(.draft | not)][0].tag_name // ""')"; then
+            echo "could not list the releases" >&2
+            exit 1
+          fi
+          if [[ -z "$tag" ]]; then
+            echo "::notice::no published release yet; only main's lockfile is checked"
             echo "tag=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          tag="$(gh release view --repo "$REPOSITORY" --json tagName --jq .tagName)"
           SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
           [[ "$tag" =~ $SEMVER ]] || { echo "unexpected latest release tag '$tag'" >&2; exit 1; }
           echo "latest release: $tag"

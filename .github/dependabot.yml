@@ -1,6 +1,9 @@
 # Keep the SHA-pinned GitHub Actions and the Cargo dependencies current, as
 # the sibling projects do; each update is a pull request that goes through CI
-# like any other change.
+# like any other change. Clean semver-patch updates of Cargo dependencies
+# merge themselves once the required checks pass; GitHub Actions updates
+# always wait for review, as release.yml runs actions no required check
+# exercises (.github/workflows/dependabot-automerge.yml).
 #
 # `cooldown` holds a version-update pull request until a week after the
 # release, so a bad, yanked or compromised release has time to be found and
