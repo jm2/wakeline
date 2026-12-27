@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- LAN server browser improvements on the Join LAN game page: explicit
+  **Local network** (with live scanning status, open-seat count and host IP,
+  and a **Refresh** action) and **Direct connect** sections (side-by-side on
+  touch screens), backed by dual mDNS + UDP broadcast discovery (UDP port
+  47431) deduplicated by certificate fingerprint.
+
 ### Changed
 
 - Default frame pacing changed from Smooth (mailbox) to VSync (`AutoVsync`:
@@ -16,6 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- LAN discovery: rank discovered host addresses by matching local subnet
+  instead of lexicographical order (avoiding Docker/WSL/Hyper-V/APIPA virtual
+  NICs beating LAN IPs), log discovery degradation warnings instead of
+  dropping them, and re-probe on Android right after acquiring the Wi-Fi
+  multicast lock.
+- Windows & macOS firewall/local-network prompts: nudge Windows Defender
+  Firewall proactively when hosting or browsing on the LAN (UDP-only binds
+  otherwise stay silent), add Private/Domain inbound UDP rules during
+  all-users Inno Setup installs (cleaned up on uninstall), and declare
+  `NSBonjourServices` (`_wakeline._udp`) in `Info.plist` for macOS Sequoia
+  Local Network Privacy.
 - Windows ARM64: prevent DXGI from hijacking `Alt+Enter` into exclusive
   fullscreen and deadlocking on minimize or focus loss (including with
   `--pipelined`) when running on Qualcomm's proprietary Adreno Vulkan driver

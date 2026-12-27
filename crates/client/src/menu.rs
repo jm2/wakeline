@@ -101,6 +101,7 @@ enum Item {
     Pipelined,
     Address,
     JoinAddress,
+    RefreshJoin,
     Found(usize),
     StartRace,
     StartHost,
@@ -147,6 +148,8 @@ pub struct Menu {
     queue: Vec<(Item, i32)>,
     browser: Option<net::discovery::Browser>,
     found: Vec<net::discovery::Found>,
+    /// When the current Join LAN scan started (menu elapsed seconds).
+    join_scan_since: Option<f64>,
     /// A problem to show under the items (bad address, no discovery).
     note: Option<String>,
     /// This machine's LAN addresses, looked up when the Host page opens.
@@ -167,6 +170,7 @@ impl Menu {
             queue: Vec::new(),
             browser: None,
             found: Vec::new(),
+            join_scan_since: None,
             note: None,
             lan: Vec::new(),
             stick_wait: 0.0,
@@ -194,6 +198,27 @@ impl Menu {
         self.browser.is_some()
     }
 
+    /// Re-query the LAN for open games (Refresh button, or after Android
+    /// acquires the Wi-Fi multicast lock).
+    pub fn refresh_browser(&mut self) {
+        self.found.clear();
+        self.join_scan_since = None;
+        self.note = None;
+        if let Some(b) = self.browser.as_mut() {
+            b.refresh();
+        } else if self.page == Some(Page::Join) {
+            match net::discovery::Browser::new() {
+                Ok(b) => {
+                    if let Some(w) = b.warning() {
+                        warn!("{w}");
+                    }
+                    self.browser = Some(b);
+                }
+                Err(e) => self.note = Some(format!("LAN discovery isn't available: {e}")),
+            }
+        }
+    }
+
     pub fn open(&mut self, page: Page) {
         self.page = Some(page);
         self.focus = 0;
@@ -203,15 +228,25 @@ impl Menu {
             self.lan = net::discovery::lan_addrs();
         }
         if page == Page::Join {
+            self.join_scan_since = None;
             if self.browser.is_none() {
                 match net::discovery::Browser::new() {
-                    Ok(b) => self.browser = Some(b),
+                    Ok(b) => {
+                        if let Some(w) = b.warning() {
+                            warn!("{w}");
+                        }
+                        self.browser = Some(b);
+                    }
                     Err(e) => self.note = Some(format!("LAN discovery isn't available: {e}")),
                 }
+            } else if let Some(b) = self.browser.as_mut() {
+                b.refresh();
+                self.found.clear();
             }
         } else {
             self.browser = None;
             self.found.clear();
+            self.join_scan_since = None;
         }
     }
 
@@ -220,6 +255,7 @@ impl Menu {
         self.editing = false;
         self.browser = None;
         self.found.clear();
+        self.join_scan_since = None;
     }
 
     /// Back to the main menu, with the item that led away in focus.
@@ -254,6 +290,15 @@ fn match_rows(game: Game) -> Vec<Item> {
         .collect()
 }
 
+/// Discovered LAN games shown on the Join page before capping, so a crowded
+/// network never overflows a phone's screen.
+fn join_list_cap() -> usize {
+    if touch_ui() { 4 } else { 6 }
+}
+
+/// How long the Join page shows "Searching..." before reporting none found.
+const JOIN_SCAN_SECS: f64 = 4.0;
+
 fn items(page: Page, m: &Menu, game: Game) -> Vec<Item> {
     use Item::*;
     match page {
@@ -268,9 +313,9 @@ fn items(page: Page, m: &Menu, game: Game) -> Vec<Item> {
             .chain(match_rows(game))
             .chain([StartHost, Back])
             .collect(),
-        Page::Join => (0..m.found.len())
+        Page::Join => (0..m.found.len().min(join_list_cap()))
             .map(Found)
-            .chain([Address, JoinAddress, Back])
+            .chain([RefreshJoin, Address, JoinAddress, Back])
             .collect(),
         // Phones are always full screen.
         Page::Settings if touch_ui() => vec![
@@ -314,6 +359,7 @@ fn label(item: Item, m: &Menu) -> String {
         Pipelined => "Render pipelining".into(),
         Address => "Address".into(),
         JoinAddress => "Join this address".into(),
+        RefreshJoin => "Refresh".into(),
         Found(i) => m
             .found
             .get(i)
@@ -416,10 +462,13 @@ fn value(item: Item, s: &Settings, m: &Menu, editing: bool, blink: bool) -> Opti
         Item::Address => format!("{}{caret}", s.address),
         Item::Found(i) => {
             let g = m.found.get(i)?;
-            let seats = format!("{} of {} seats free", g.info.free, g.info.seats);
-            match Game::from_key(&g.info.ruleset) {
-                Some(game) => format!("{}, {seats}", crate::hud::mode_name(game)),
-                None => seats,
+            match g.addrs.first() {
+                Some(&addr) => format!(
+                    "{} open  {}",
+                    g.info.free,
+                    net::discovery::address_text(addr)
+                ),
+                None => format!("{} of {} open", g.info.free, g.info.seats),
             }
         }
         _ => return None,
@@ -491,9 +540,18 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
             net::DEFAULT_PORT
         ),
         JoinAddress => "Connect to the address above.".into(),
+        RefreshJoin => "Search the local network again for open games.".into(),
         Found(i) => m.found.get(i).map_or_else(String::new, |g| {
-            let at = g.addrs.first().map_or_else(String::new, |a| format!(" at {a}"));
-            format!("Join this game{at}.")
+            let at = g.addrs.first().map_or_else(String::new, |&a| {
+                format!(" at {}", net::discovery::address_text(a))
+            });
+            let mode = Game::from_key(&g.info.ruleset)
+                .map(|game| format!("{} ", crate::hud::mode_name(game)))
+                .unwrap_or_default();
+            format!(
+                "Join this {mode}game ({} of {} seats open){at}.",
+                g.info.free, g.info.seats
+            )
         }),
         StartRace => format!(
             "{} {} bots, {}.",
@@ -540,6 +598,64 @@ pub struct RowValue(usize);
 pub struct HelpText;
 #[derive(Component)]
 pub struct NoteText;
+#[derive(Component)]
+pub struct JoinStatusText;
+#[derive(Component)]
+pub struct JoinEmptyText;
+
+fn join_status_line(m: &Menu, now: f64) -> String {
+    if m.browser.is_none() {
+        return "LOCAL NETWORK  -  Unavailable".into();
+    }
+    let total = m.found.len();
+    if total > 0 {
+        let cap = join_list_cap();
+        if total > cap {
+            format!("LOCAL NETWORK  -  {total} found (showing {cap})")
+        } else if total == 1 {
+            "LOCAL NETWORK  -  1 game found".into()
+        } else {
+            format!("LOCAL NETWORK  -  {total} games found")
+        }
+    } else if m.join_scan_since.is_none_or(|t| now - t < JOIN_SCAN_SECS) {
+        "LOCAL NETWORK  -  Searching...".into()
+    } else {
+        "LOCAL NETWORK  -  No games found".into()
+    }
+}
+
+fn join_empty_line(m: &Menu, now: f64) -> String {
+    if m.browser.is_none() {
+        "LAN discovery is unavailable. Enter an address below.".into()
+    } else if m.join_scan_since.is_none_or(|t| now - t < JOIN_SCAN_SECS) {
+        "Searching for games on this network...".into()
+    } else {
+        "No LAN games found yet. Press Refresh or enter an address.".into()
+    }
+}
+
+fn next_focus_after_rebuild(
+    page: Option<Page>,
+    old_items: &[Item],
+    old_focus: usize,
+    new_items: &[Item],
+    editing: bool,
+) -> usize {
+    let was = old_items.get(old_focus).copied();
+    let had_found = old_items.iter().any(|i| matches!(i, Item::Found(_)));
+    let has_found = new_items.iter().any(|i| matches!(i, Item::Found(_)));
+    if page == Some(Page::Join)
+        && !had_found
+        && has_found
+        && !editing
+        && matches!(was, None | Some(Item::RefreshJoin))
+    {
+        return 0;
+    }
+    was.and_then(|w| new_items.iter().position(|&i| i == w))
+        .unwrap_or(old_focus)
+        .min(new_items.len().saturating_sub(1))
+}
 
 const ACCENT: Color = palette::ICE;
 const SHADE: Color = Color::srgba(0.039, 0.059, 0.118, 0.94);
@@ -585,12 +701,8 @@ pub fn build(
     if menu.drawn.as_ref() == Some(&key) {
         return;
     }
-    let was = menu.items.get(menu.focus).copied();
+    menu.focus = next_focus_after_rebuild(menu.page, &menu.items, menu.focus, &want, menu.editing);
     menu.items = want;
-    menu.focus = was
-        .and_then(|w| menu.items.iter().position(|&i| i == w))
-        .unwrap_or(menu.focus)
-        .min(menu.items.len().saturating_sub(1));
     menu.drawn = Some(key);
     let Ok(root) = root.single() else { return };
     commands.entity(root).despawn_children();
@@ -598,8 +710,8 @@ pub fn build(
 
     let touch = touch_ui();
     // On a touch screen a sub-page's Back sits beside its heading, and a
-    // long page puts its rows in two columns: a landscape phone has width
-    // to spare, not height.
+    // long page (or the Join page, with Local Network and Direct Connect) puts
+    // its rows in two columns: a landscape phone has width to spare, not height.
     let header_back = touch && !page.overlay() && page != Page::Main;
     let listed: Vec<(usize, Item)> = menu
         .items
@@ -608,11 +720,13 @@ pub fn build(
         .enumerate()
         .filter(|&(_, item)| !(header_back && item == Item::Back))
         .collect();
-    let columns = if touch && !page.overlay() && listed.len() > TOUCH_COLUMN {
+    let columns = if touch && !page.overlay() && (listed.len() > TOUCH_COLUMN || page == Page::Join)
+    {
         2
     } else {
         1
     };
+    let join_empty = page == Page::Join && menu.found.is_empty();
     // Long pages (a match's setup) pack their rows closer on a desktop,
     // to fit a small window.
     let style = if touch {
@@ -621,7 +735,16 @@ pub fn build(
         RowStyle::desktop(menu.items.len() > 8)
     };
     let rows = |p: &mut ChildSpawnerCommands| {
+        if page == Page::Join {
+            spawn_section(p, "LOCAL NETWORK", true, false, touch);
+            if join_empty {
+                spawn_join_empty(p, style.width, touch);
+            }
+        }
         for &(i, item) in &listed {
+            if page == Page::Join && item == Item::Address {
+                spawn_section(p, "DIRECT CONNECT", false, true, touch);
+            }
             spawn_row(p, i, item, style);
         }
     };
@@ -807,7 +930,39 @@ pub fn build(
                 }),
                 ..default()
             };
-            if columns == 2 {
+            if columns == 2 && page == Page::Join {
+                // Local network on the left, direct address entry on the right.
+                let split = listed
+                    .iter()
+                    .position(|&(_, item)| item == Item::Address)
+                    .unwrap_or(listed.len());
+                c.spawn((
+                    Node {
+                        column_gap: px(COLUMN_GAP),
+                        align_items: AlignItems::Start,
+                        ..default()
+                    },
+                    Hovered::default(),
+                ))
+                .with_children(|cols| {
+                    cols.spawn(column.clone()).with_children(|p| {
+                        spawn_section(p, "LOCAL NETWORK", true, false, touch);
+                        if join_empty {
+                            spawn_join_empty(p, style.width, touch);
+                        }
+                        for &(i, item) in &listed[..split] {
+                            spawn_row(p, i, item, style);
+                        }
+                    });
+                    cols.spawn(column.clone()).with_children(|p| {
+                        spawn_section(p, "DIRECT CONNECT", false, false, touch);
+                        for &(i, item) in &listed[split..] {
+                            spawn_row(p, i, item, style);
+                        }
+                    });
+                });
+                help_texts(c, span);
+            } else if columns == 2 {
                 // Down the first column, then the second.
                 let split = listed.len().div_ceil(2);
                 c.spawn((
@@ -1058,6 +1213,63 @@ fn spawn_back(p: &mut ChildSpawnerCommands, i: usize) {
     });
 }
 
+fn spawn_section(
+    p: &mut ChildSpawnerCommands,
+    title: &str,
+    live_status: bool,
+    top_gap: bool,
+    touch: bool,
+) {
+    let node = Node {
+        margin: UiRect::new(
+            px(if touch { 8 } else { 12 }),
+            px(0),
+            px(if top_gap {
+                if touch { 6.0 } else { 12.0 }
+            } else {
+                0.0
+            }),
+            px(if touch { 2.0 } else { 4.0 }),
+        ),
+        ..default()
+    };
+    if live_status {
+        p.spawn((
+            Text::new(title),
+            font(12.0),
+            TextColor(ACCENT.with_alpha(0.75)),
+            node,
+            JoinStatusText,
+        ));
+    } else {
+        p.spawn((
+            Text::new(title),
+            font(12.0),
+            TextColor(ACCENT.with_alpha(0.75)),
+            node,
+        ));
+    }
+}
+
+fn spawn_join_empty(p: &mut ChildSpawnerCommands, width: f32, touch: bool) {
+    p.spawn((
+        Text::new("Searching for games on this network..."),
+        font(if touch { 14.0 } else { 15.0 }),
+        TextColor(palette::MUTED),
+        Node {
+            margin: UiRect::new(
+                px(if touch { 8 } else { 12 }),
+                px(0),
+                px(2),
+                px(if touch { 2.0 } else { 4.0 }),
+            ),
+            max_width: px((width - 20.0).max(160.0)),
+            ..default()
+        },
+        JoinEmptyText,
+    ));
+}
+
 fn spawn_row(p: &mut ChildSpawnerCommands, i: usize, item: Item, style: RowStyle) {
     let kind = item.kind();
     let act =
@@ -1166,6 +1378,8 @@ pub fn refresh(
         Query<(&RowValue, &mut Text, &mut TextColor)>,
         Query<&mut Text, With<HelpText>>,
         Query<&mut TextSpan, With<NoteText>>,
+        Query<&mut Text, With<JoinStatusText>>,
+        Query<&mut Text, With<JoinEmptyText>>,
     )>,
 ) {
     if menu.page.is_none() {
@@ -1250,6 +1464,21 @@ pub fn refresh(
         && t.0 != note
     {
         t.0 = note;
+    }
+    if menu.page == Some(Page::Join) {
+        let now = time.elapsed_secs_f64();
+        let status = join_status_line(&menu, now);
+        if let Ok(mut t) = texts.p4().single_mut()
+            && t.0 != status
+        {
+            t.0 = status;
+        }
+        let empty = join_empty_line(&menu, now);
+        if let Ok(mut t) = texts.p5().single_mut()
+            && t.0 != empty
+        {
+            t.0 = empty;
+        }
     }
 }
 
@@ -1510,6 +1739,7 @@ pub fn act(
                     ))
                 }
             },
+            Item::RefreshJoin => menu.refresh_browser(),
             Item::Found(i) => {
                 let target = menu.found.get(i).and_then(|g| {
                     Some(Mode::Join {
@@ -1630,6 +1860,9 @@ pub fn watch(
             }
         }
     }
+    if menu.page == Some(Page::Join) {
+        menu.join_scan_since.get_or_insert(now);
+    }
     if let Some(b) = menu.browser.as_mut() {
         let found: Vec<_> = b
             .poll()
@@ -1708,5 +1941,34 @@ mod tests {
         s.host_bots += 1;
         assert!(heavy_for_a_phone(Page::Host, &s).is_some());
         assert!(heavy_for_a_phone(Page::Settings, &s).is_none());
+    }
+
+    #[test]
+    fn join_page_focuses_first_found_game_without_stealing_address_focus() {
+        let empty = vec![
+            Item::RefreshJoin,
+            Item::Address,
+            Item::JoinAddress,
+            Item::Back,
+        ];
+        let with_game = vec![
+            Item::Found(0),
+            Item::RefreshJoin,
+            Item::Address,
+            Item::JoinAddress,
+            Item::Back,
+        ];
+        assert_eq!(
+            next_focus_after_rebuild(Some(Page::Join), &empty, 0, &with_game, false),
+            0
+        );
+        assert_eq!(
+            next_focus_after_rebuild(Some(Page::Join), &empty, 1, &with_game, false),
+            2
+        );
+        assert_eq!(
+            next_focus_after_rebuild(Some(Page::Join), &empty, 1, &with_game, true),
+            2
+        );
     }
 }

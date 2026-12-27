@@ -561,12 +561,20 @@ impl MulticastLock {
 /// Hold the multicast lock while the Join page or `--find` looks for
 /// games, or a game hosted here advertises itself, and only then: it costs
 /// a phone battery.
-fn multicast_lock(menu: Res<Menu>, s: Res<Session>, mut lock: Local<Multicast>) {
+fn multicast_lock(mut menu: ResMut<Menu>, s: Res<Session>, mut lock: Local<Multicast>) {
     let want = menu.browsing() || s.on_lan();
     match (&*lock, want) {
         (Multicast::Off, true) => {
             *lock = match MulticastLock::acquire() {
-                Ok(l) => Multicast::Held { _lock: l },
+                Ok(l) => {
+                    // On Android, `menu::open(Page::Join)` sends its first
+                    // discovery query before this system runs; re-probe once
+                    // the Wi-Fi multicast filter is lifted.
+                    if cfg!(target_os = "android") && menu.browsing() {
+                        menu.refresh_browser();
+                    }
+                    Multicast::Held { _lock: l }
+                }
                 Err(e) => {
                     warn!("No Wi-Fi multicast lock, so LAN discovery may not work: {e}");
                     Multicast::Failed

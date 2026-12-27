@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! LAN discovery over mDNS/DNS-SD (ADR 0008): hosts advertise
-//! `_wakeline._udp`, and joiners browse for it.
+//! LAN discovery over mDNS/DNS-SD plus a lightweight UDP broadcast probe
+//! fallback (ADR 0008): hosts advertise `_wakeline._udp` and answer UDP
+//! probes on [`DISCOVERY_PORT`], and joiners listen to both, deduplicating
+//! hosts by certificate fingerprint.
 
-use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
@@ -11,9 +18,32 @@ use crate::tls::Fingerprint;
 
 pub const SERVICE: &str = "_wakeline._udp.local.";
 
+/// UDP port used for LAN broadcast discovery probes (separate from the QUIC
+/// game port so custom `--port` hosts are still found).
+pub const DISCOVERY_PORT: u16 = 47_431;
+
+const PROBE_MAGIC: [u8; 8] = *b"WLDISC1\0";
+const REPLY_MAGIC: [u8; 8] = *b"WLDREP1\0";
+const PROBE_LEN: usize = 16;
+const MAX_REPLY_LEN: usize = 512;
+const MAX_NAME_BYTES: usize = 120;
+const MAX_RULESET_BYTES: usize = 64;
+
 /// Games a browser lists at most: anyone on the LAN can advertise, so a
 /// flood of adverts mustn't grow the list without end.
 const LISTED_MOST: usize = 64;
+
+/// How often the UDP probe browser re-broadcasts while open.
+const UDP_PROBE_EVERY: Duration = Duration::from_secs(2);
+
+/// How long a UDP-discovered game stays listed without another reply.
+const UDP_EXPIRE_AFTER: Duration = Duration::from_secs(6);
+
+/// Cap UDP replies per second so a host can't be abused for LAN amplification.
+const MAX_REPLIES_PER_SEC: u32 = 32;
+
+/// Cap UDP packets drained per `poll()` call so a flood can't stall a UI frame.
+const MAX_DRAIN_PER_POLL: usize = 128;
 
 /// What a host tells the LAN about its game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,15 +56,24 @@ pub struct GameInfo {
     pub fingerprint: Option<Fingerprint>,
 }
 
-/// An advertised game; dropping it withdraws the advert.
-pub struct Advert {
-    daemon: ServiceDaemon,
-    fullname: String,
-    info: GameInfo,
-    instance: String,
-    host: String,
-    port: u16,
+/// Windows Defender Firewall (WFP) only triggers its interactive "Allow
+/// access" dialog proactively on TCP `listen()` (`FWPM_LAYER_ALE_AUTH_LISTEN`),
+/// not on UDP `bind()`. Because our game transport (QUIC) and LAN discovery
+/// (mDNS + UDP broadcast) are UDP-only, binding and immediately dropping an
+/// ephemeral wildcard TCP listener once per process when starting LAN host or
+/// browse nudges Windows to show the standard prompt (which allows both TCP
+/// and UDP for this binary).
+#[cfg(windows)]
+pub fn nudge_windows_firewall() {
+    static NUDGED: std::sync::Once = std::sync::Once::new();
+    NUDGED.call_once(|| {
+        let _ = std::net::TcpListener::bind("0.0.0.0:0");
+    });
 }
+
+/// No-op outside Windows.
+#[cfg(not(windows))]
+pub fn nudge_windows_firewall() {}
 
 /// The addresses other machines on the LAN can reach this one at, best
 /// first: private IPv4 (home and office networks), other IPv4, then IPv6.
@@ -55,6 +94,27 @@ pub fn lan_addrs() -> Vec<IpAddr> {
     found.into_iter().map(|(_, ip)| ip).collect()
 }
 
+fn is_virtual_iface(iface: &str) -> bool {
+    const VIRTUAL: [&str; 14] = [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vboxnet",
+        "vmnet",
+        "podman",
+        "cni",
+        "flannel",
+        "lxc",
+        "lxd",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+    ];
+    let lower = iface.to_ascii_lowercase();
+    VIRTUAL.iter().any(|p| lower.starts_with(p))
+}
+
 /// How good `ip` on interface `iface` is for others to join at: lower is
 /// better, None for never.
 fn reach_rank(iface: &str, ip: IpAddr) -> Option<u8> {
@@ -62,7 +122,7 @@ fn reach_rank(iface: &str, ip: IpAddr) -> Option<u8> {
         return None;
     }
     let class = match ip {
-        IpAddr::V4(v4) if v4.is_link_local() => return None,
+        IpAddr::V4(v4) if v4.is_link_local() || v4.is_broadcast() => return None,
         IpAddr::V4(v4) if v4.is_private() => 0,
         IpAddr::V4(_) => 1,
         // Link-local IPv6 needs a scope to be typed, so it's no use here.
@@ -71,12 +131,7 @@ fn reach_rank(iface: &str, ip: IpAddr) -> Option<u8> {
         IpAddr::V6(v6) if v6.segments()[0] & 0xfe00 == 0xfc00 => 2,
         IpAddr::V6(_) => 3,
     };
-    const VIRTUAL: [&str; 11] = [
-        "docker", "br-", "veth", "virbr", "vboxnet", "vmnet", "podman", "cni", "flannel", "lxc",
-        "lxd",
-    ];
-    let virt = VIRTUAL.iter().any(|p| iface.starts_with(p));
-    Some(class + if virt { 10 } else { 0 })
+    Some(class + if is_virtual_iface(iface) { 10 } else { 0 })
 }
 
 /// An address as people should type it: no port when it's the default.
@@ -88,34 +143,256 @@ pub fn address_text(a: SocketAddr) -> String {
     }
 }
 
-pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, String> {
-    let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
-    // Instance names must be unique on the LAN: add a random suffix.
-    let tag: u32 = rand_tag();
-    let instance = format!("{} {:04x}", sanitize(&info.name), tag & 0xffff);
-    let host = format!("wakeline-{tag:08x}.local.");
-    let svc = service(info, &instance, &host, port)?;
-    let fullname = svc.get_fullname().to_string();
-    daemon.register(svc).map_err(|e| e.to_string())?;
-    Ok(Advert {
-        daemon,
-        fullname,
-        info: info.clone(),
-        instance,
-        host,
-        port,
+/// Active, non-virtual IPv4 `(ip, netmask)` pairs on this machine.
+fn local_ipv4_subnets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    ifaces
+        .into_iter()
+        .filter(|i| i.oper_status != if_addrs::IfOperStatus::Down && !is_virtual_iface(&i.name))
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(v4)
+                if !v4.ip.is_loopback()
+                    && !v4.ip.is_unspecified()
+                    && !v4.ip.is_link_local()
+                    && !v4.ip.is_multicast() =>
+            {
+                Some((v4.ip, v4.netmask))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// UDP broadcast destinations to probe on `port`: directed subnet broadcasts
+/// for active non-virtual IPv4 interfaces, plus limited broadcast and loopback
+/// (so same-machine sessions also discover each other).
+fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |ip: Ipv4Addr| {
+        if seen.insert(ip) {
+            out.push(SocketAddr::new(IpAddr::V4(ip), port));
+        }
+    };
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for i in ifaces {
+            if i.oper_status == if_addrs::IfOperStatus::Down || is_virtual_iface(&i.name) {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = i.addr {
+                if v4.ip.is_loopback()
+                    || v4.ip.is_unspecified()
+                    || v4.ip.is_link_local()
+                    || v4.ip.is_multicast()
+                {
+                    continue;
+                }
+                if let Some(bcast) = v4.broadcast {
+                    push(bcast);
+                } else if v4.netmask != Ipv4Addr::BROADCAST {
+                    let ip = u32::from(v4.ip);
+                    let mask = u32::from(v4.netmask);
+                    push(Ipv4Addr::from(ip | !mask));
+                }
+            }
+        }
+    }
+    push(Ipv4Addr::BROADCAST);
+    push(Ipv4Addr::LOCALHOST);
+    out
+}
+
+fn same_v4_subnet(ip: Ipv4Addr, subnets: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    let target = u32::from(ip);
+    subnets.iter().any(|&(local, mask)| {
+        let m = u32::from(mask);
+        m != 0 && (target & m) == (u32::from(local) & m)
     })
 }
 
-impl Advert {
-    /// Keep the advert in step with the lobby: withdraw it when no seat is
-    /// open (full, or started), so browsers only list games they can join,
-    /// and announce it again, under a fresh name, if seats open up.
-    ///
-    /// The open-seat count isn't updated in place: registering over our own
-    /// live record makes the daemon see a name conflict and list the game
-    /// twice.
-    pub fn set_open(&mut self, open: u16) {
+/// Filter and rank addresses reported for a discovered host so the address
+/// matching our own LAN subnet comes first instead of Docker/WSL/APIPA NICs.
+fn rank_discovered_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    local_subnets: &[(Ipv4Addr, Ipv4Addr)],
+) -> Vec<SocketAddr> {
+    let mut ranked: Vec<(u8, SocketAddr)> = Vec::new();
+    let mut loopback: Vec<SocketAddr> = Vec::new();
+    for a in addrs {
+        let ip = a.ip();
+        if ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if ip.is_loopback() {
+            loopback.push(a);
+            continue;
+        }
+        let tier = match ip {
+            IpAddr::V4(v4) if v4.is_link_local() || v4.is_broadcast() => continue,
+            IpAddr::V4(v4) if same_v4_subnet(v4, local_subnets) => 0,
+            // Prefer 192.168/16 and 10/8 over 172.16/12 (Docker/WSL bridges)
+            // when the client subnet wasn't matched directly.
+            IpAddr::V4(v4) if v4.octets()[0] == 192 && v4.octets()[1] == 168 => 1,
+            IpAddr::V4(v4) if v4.octets()[0] == 10 => 1,
+            IpAddr::V4(v4) if v4.is_private() => 2,
+            IpAddr::V4(_) => 3,
+            IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => continue,
+            IpAddr::V6(v6) if v6.segments()[0] & 0xfe00 == 0xfc00 => 4,
+            IpAddr::V6(_) => 5,
+        };
+        ranked.push((tier, a));
+    }
+    if ranked.is_empty() {
+        loopback.sort();
+        loopback.dedup();
+        return loopback;
+    }
+    ranked.sort();
+    ranked.dedup_by_key(|(_, a)| *a);
+    ranked.into_iter().map(|(_, a)| a).collect()
+}
+
+// ---------- UDP probe wire codec ----------
+
+fn encode_probe(major: u16) -> [u8; PROBE_LEN] {
+    let mut buf = [0u8; PROBE_LEN];
+    buf[..8].copy_from_slice(&PROBE_MAGIC);
+    buf[8..10].copy_from_slice(&major.to_le_bytes());
+    buf
+}
+
+fn is_valid_probe(buf: &[u8]) -> bool {
+    buf.len() == PROBE_LEN && buf[..8] == PROBE_MAGIC
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+fn encode_reply(info: &GameInfo, open: u16, game_port: u16) -> Vec<u8> {
+    let name = truncate_utf8(&info.name, MAX_NAME_BYTES);
+    let ruleset = truncate_utf8(&info.ruleset, MAX_RULESET_BYTES);
+    let mut out = Vec::with_capacity(64 + name.len() + ruleset.len());
+    out.extend_from_slice(&REPLY_MAGIC);
+    out.extend_from_slice(&info.major.to_le_bytes());
+    out.extend_from_slice(&game_port.to_le_bytes());
+    out.extend_from_slice(&open.to_le_bytes());
+    out.extend_from_slice(&info.seats.to_le_bytes());
+    match info.fingerprint {
+        Some(fp) => {
+            out.push(1);
+            out.extend_from_slice(&fp.0);
+        }
+        None => out.push(0),
+    }
+    out.push(name.len() as u8);
+    out.extend_from_slice(name);
+    out.push(ruleset.len() as u8);
+    out.extend_from_slice(ruleset);
+    out
+}
+
+fn decode_reply(buf: &[u8]) -> Option<(GameInfo, u16)> {
+    if buf.len() < 19 || buf.len() > MAX_REPLY_LEN || buf[..8] != REPLY_MAGIC {
+        return None;
+    }
+    let major = u16::from_le_bytes([buf[8], buf[9]]);
+    let game_port = u16::from_le_bytes([buf[10], buf[11]]);
+    if game_port == 0 {
+        return None;
+    }
+    let free = u16::from_le_bytes([buf[12], buf[13]]);
+    let seats = u16::from_le_bytes([buf[14], buf[15]]);
+    let mut pos = 16;
+    let fingerprint = match *buf.get(pos)? {
+        0 => {
+            pos += 1;
+            None
+        }
+        1 => {
+            pos += 1;
+            let bytes: [u8; 32] = buf.get(pos..pos + 32)?.try_into().ok()?;
+            pos += 32;
+            Some(Fingerprint(bytes))
+        }
+        _ => return None,
+    };
+    let name_len = usize::from(*buf.get(pos)?);
+    pos += 1;
+    if name_len > MAX_NAME_BYTES {
+        return None;
+    }
+    let name_raw = std::str::from_utf8(buf.get(pos..pos + name_len)?).ok()?;
+    pos += name_len;
+    let ruleset_len = usize::from(*buf.get(pos)?);
+    pos += 1;
+    if ruleset_len > MAX_RULESET_BYTES {
+        return None;
+    }
+    let ruleset_raw = std::str::from_utf8(buf.get(pos..pos + ruleset_len)?).ok()?;
+    pos += ruleset_len;
+    if pos != buf.len() {
+        return None;
+    }
+    let name = proto::clean_text(name_raw, 40);
+    if name.is_empty() {
+        return None;
+    }
+    let ruleset = proto::clean_text(ruleset_raw, 16);
+    Some((
+        GameInfo {
+            name,
+            major,
+            ruleset,
+            free,
+            seats,
+            fingerprint,
+        },
+        game_port,
+    ))
+}
+
+// ---------- Advert (mDNS + UDP responder) ----------
+
+struct MdnsAdvert {
+    daemon: ServiceDaemon,
+    fullname: String,
+    info: GameInfo,
+    instance: String,
+    host: String,
+    port: u16,
+}
+
+impl MdnsAdvert {
+    fn start(info: &GameInfo, port: u16) -> Result<MdnsAdvert, String> {
+        let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
+        // Instance names must be unique on the LAN: add a random suffix.
+        let tag: u32 = rand_tag();
+        let instance = format!("{} {:04x}", sanitize(&info.name), tag & 0xffff);
+        let host = format!("wakeline-{tag:08x}.local.");
+        let svc = service(info, &instance, &host, port)?;
+        let fullname = svc.get_fullname().to_string();
+        daemon.register(svc).map_err(|e| e.to_string())?;
+        Ok(MdnsAdvert {
+            daemon,
+            fullname,
+            info: info.clone(),
+            instance,
+            host,
+            port,
+        })
+    }
+
+    fn set_open(&mut self, open: u16) {
         let live = self.info.free > 0;
         if open == 0 && live {
             let _ = self.daemon.unregister(&self.fullname);
@@ -128,6 +405,150 @@ impl Advert {
                 self.fullname = svc.get_fullname().to_string();
                 let _ = self.daemon.register(svc);
             }
+        }
+    }
+}
+
+impl Drop for MdnsAdvert {
+    fn drop(&mut self) {
+        let _ = self.daemon.unregister(&self.fullname);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+struct UdpResponder {
+    free: Arc<AtomicU16>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    bound: SocketAddr,
+}
+
+impl UdpResponder {
+    fn start(info: &GameInfo, game_port: u16, bind: SocketAddr) -> Result<UdpResponder, String> {
+        let sock = UdpSocket::bind(bind).map_err(|e| format!("UDP discovery on {bind}: {e}"))?;
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+        #[cfg(test)]
+        let bound = sock.local_addr().map_err(|e| e.to_string())?;
+        let free = Arc::new(AtomicU16::new(info.free));
+        let stop = Arc::new(AtomicBool::new(false));
+        let free_t = free.clone();
+        let stop_t = stop.clone();
+        let info = info.clone();
+        let thread = std::thread::Builder::new()
+            .name("wakeline-disc".into())
+            .spawn(move || {
+                let mut buf = [0u8; 64];
+                let mut window = Instant::now();
+                let mut sent = 0u32;
+                while !stop_t.load(Ordering::Relaxed) {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            let open = free_t.load(Ordering::Relaxed);
+                            if open == 0 || !is_valid_probe(&buf[..n]) {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            if now.duration_since(window) >= Duration::from_secs(1) {
+                                window = now;
+                                sent = 0;
+                            }
+                            if sent >= MAX_REPLIES_PER_SEC {
+                                continue;
+                            }
+                            sent += 1;
+                            let reply = encode_reply(&info, open, game_port);
+                            let _ = sock.send_to(&reply, src);
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(UdpResponder {
+            free,
+            stop,
+            thread: Some(thread),
+            #[cfg(test)]
+            bound,
+        })
+    }
+
+    fn set_open(&self, open: u16) {
+        self.free.store(open, Ordering::Relaxed);
+    }
+}
+
+impl Drop for UdpResponder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// An advertised game; dropping it withdraws the advert.
+pub struct Advert {
+    mdns: Option<MdnsAdvert>,
+    udp: Option<UdpResponder>,
+    warning: Option<String>,
+}
+
+pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, String> {
+    let mdns = MdnsAdvert::start(info, port);
+    let udp = UdpResponder::start(info, port, SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)));
+    match (mdns, udp) {
+        (Ok(m), Ok(u)) => Ok(Advert {
+            mdns: Some(m),
+            udp: Some(u),
+            warning: None,
+        }),
+        (Ok(m), Err(eu)) => Ok(Advert {
+            mdns: Some(m),
+            udp: None,
+            warning: Some(format!(
+                "UDP broadcast discovery unavailable ({eu}); using mDNS only"
+            )),
+        }),
+        (Err(em), Ok(u)) => Ok(Advert {
+            mdns: None,
+            udp: Some(u),
+            warning: Some(format!(
+                "mDNS discovery unavailable ({em}); using UDP broadcast only"
+            )),
+        }),
+        (Err(em), Err(eu)) => Err(format!("mDNS: {em}; UDP: {eu}")),
+    }
+}
+
+impl Advert {
+    /// Non-fatal degradation note when only one of mDNS or UDP broadcast
+    /// could start.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    /// Keep the advert in step with the lobby: withdraw it when no seat is
+    /// open (full, or started), so browsers only list games they can join,
+    /// and announce it again, under a fresh name, if seats open up.
+    ///
+    /// The mDNS open-seat count isn't updated in place: registering over our
+    /// own live record makes the daemon see a name conflict and list the game
+    /// twice. The UDP responder updates its live count atomically.
+    pub fn set_open(&mut self, open: u16) {
+        if let Some(m) = self.mdns.as_mut() {
+            m.set_open(open);
+        }
+        if let Some(u) = self.udp.as_ref() {
+            u.set_open(open);
         }
     }
 }
@@ -150,40 +571,103 @@ fn service(info: &GameInfo, instance: &str, host: &str, port: u16) -> Result<Ser
     )
 }
 
-impl Drop for Advert {
-    fn drop(&mut self) {
-        let _ = self.daemon.unregister(&self.fullname);
-        let _ = self.daemon.shutdown();
-    }
-}
+// ---------- Browser (mDNS + UDP probe) ----------
 
 /// A game found on the LAN.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub info: GameInfo,
     pub addrs: Vec<SocketAddr>,
 }
 
-/// Browses for games. Call [`Browser::poll`] regularly; it returns the
-/// current list.
-pub struct Browser {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DedupKey {
+    Fp(Fingerprint),
+    Fallback(u16, String),
+}
+
+fn dedup_key(f: &Found) -> DedupKey {
+    if let Some(fp) = f.info.fingerprint {
+        DedupKey::Fp(fp)
+    } else {
+        let port = f.addrs.first().map_or(0, SocketAddr::port);
+        DedupKey::Fallback(port, f.info.name.clone())
+    }
+}
+
+/// Merge mDNS and UDP-discovered games into one deduplicated, deterministically
+/// ordered list. When both backends see the same host, the UDP reply's source
+/// address (proven routable) goes first and UDP's live `free` count wins.
+fn merge_found(mdns: &[Found], udp: &[Found]) -> Vec<Found> {
+    let mut by_key: HashMap<DedupKey, Found> = HashMap::new();
+    for g in udp {
+        let key = dedup_key(g);
+        by_key
+            .entry(key)
+            .and_modify(|existing| {
+                existing.info = g.info.clone();
+                for &a in &g.addrs {
+                    if !existing.addrs.contains(&a) {
+                        existing.addrs.push(a);
+                    }
+                }
+            })
+            .or_insert_with(|| g.clone());
+    }
+    for g in mdns {
+        let key = dedup_key(g);
+        by_key
+            .entry(key)
+            .and_modify(|existing| {
+                for &a in &g.addrs {
+                    if !existing.addrs.contains(&a) {
+                        existing.addrs.push(a);
+                    }
+                }
+            })
+            .or_insert_with(|| g.clone());
+    }
+    let mut list: Vec<Found> = by_key.into_values().collect();
+    list.sort_by(|a, b| {
+        a.info
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.info.name.to_ascii_lowercase())
+            .then_with(|| a.addrs.first().cmp(&b.addrs.first()))
+    });
+    list.truncate(LISTED_MOST);
+    list
+}
+
+struct MdnsBrowser {
     daemon: ServiceDaemon,
     rx: mdns_sd::Receiver<ServiceEvent>,
     games: BTreeMap<String, Found>,
 }
 
-impl Browser {
-    pub fn new() -> Result<Browser, String> {
+impl MdnsBrowser {
+    fn new() -> Result<MdnsBrowser, String> {
         let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
         let rx = daemon.browse(SERVICE).map_err(|e| e.to_string())?;
-        Ok(Browser {
+        Ok(MdnsBrowser {
             daemon,
             rx,
             games: BTreeMap::new(),
         })
     }
 
-    pub fn poll(&mut self) -> Vec<Found> {
+    fn refresh(&mut self) {
+        self.games.clear();
+        let _ = self.daemon.stop_browse(SERVICE);
+        if let Ok(rx) = self.daemon.browse(SERVICE) {
+            self.rx = rx;
+        }
+    }
+
+    /// Returns any fingerprints explicitly removed by mDNS so the UDP cache
+    /// can drop them promptly too.
+    fn poll(&mut self, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Fingerprint> {
+        let mut removed = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 ServiceEvent::ServiceResolved(s) => {
@@ -200,35 +684,227 @@ impl Browser {
                         fingerprint: get("fp").and_then(|v| Fingerprint::from_hex(&v)),
                     };
                     let port = s.get_port();
-                    // Only addresses a game could be at.
-                    let mut addrs: Vec<SocketAddr> = s
-                        .get_addresses_v4()
-                        .into_iter()
-                        .filter(|ip| {
-                            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
-                        })
-                        .map(|ip| SocketAddr::new(ip.into(), port))
-                        .collect();
-                    addrs.sort();
+                    let addrs = rank_discovered_addrs(
+                        s.get_addresses()
+                            .iter()
+                            .map(|ip| SocketAddr::new(ip.to_ip_addr(), port)),
+                        local_subnets,
+                    );
                     let key = s.get_fullname().to_string();
                     if self.games.len() < LISTED_MOST || self.games.contains_key(&key) {
                         self.games.insert(key, Found { info, addrs });
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    self.games.remove(&fullname);
+                    if let Some(old) = self.games.remove(&fullname)
+                        && let Some(fp) = old.info.fingerprint
+                    {
+                        removed.push(fp);
+                    }
                 }
                 _ => {}
             }
         }
-        self.games.values().cloned().collect()
+        removed
     }
 }
 
-impl Drop for Browser {
+impl Drop for MdnsBrowser {
     fn drop(&mut self) {
         let _ = self.daemon.stop_browse(SERVICE);
         let _ = self.daemon.shutdown();
+    }
+}
+
+struct UdpBrowser {
+    sock: UdpSocket,
+    targets: Vec<SocketAddr>,
+    discovery_port: u16,
+    custom_targets: bool,
+    last_probe: Option<Instant>,
+    games: HashMap<DedupKey, (Found, Instant)>,
+}
+
+impl UdpBrowser {
+    fn new(discovery_port: u16) -> Result<UdpBrowser, String> {
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP browser: {e}"))?;
+        let _ = sock.set_broadcast(true);
+        sock.set_nonblocking(true)
+            .map_err(|e| format!("UDP browser nonblocking: {e}"))?;
+        let mut b = UdpBrowser {
+            sock,
+            targets: broadcast_targets(discovery_port),
+            discovery_port,
+            custom_targets: false,
+            last_probe: None,
+            games: HashMap::new(),
+        };
+        b.send_probes();
+        Ok(b)
+    }
+
+    #[cfg(test)]
+    fn new_for_targets(targets: Vec<SocketAddr>) -> Result<UdpBrowser, String> {
+        let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let mut b = UdpBrowser {
+            sock,
+            targets,
+            discovery_port: 0,
+            custom_targets: true,
+            last_probe: None,
+            games: HashMap::new(),
+        };
+        b.send_probes();
+        Ok(b)
+    }
+
+    fn send_probes(&mut self) {
+        let probe = encode_probe(proto::PROTOCOL_MAJOR);
+        for &target in &self.targets {
+            let _ = self.sock.send_to(&probe, target);
+        }
+        self.last_probe = Some(Instant::now());
+    }
+
+    fn refresh(&mut self) {
+        self.games.clear();
+        if !self.custom_targets {
+            self.targets = broadcast_targets(self.discovery_port);
+        }
+        self.send_probes();
+    }
+
+    fn remove_fingerprint(&mut self, fp: Fingerprint) {
+        self.games.remove(&DedupKey::Fp(fp));
+    }
+
+    fn poll(&mut self, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) {
+        let now = Instant::now();
+        if self
+            .last_probe
+            .is_none_or(|t| now.duration_since(t) >= UDP_PROBE_EVERY)
+        {
+            self.send_probes();
+        }
+        let mut buf = [0u8; MAX_REPLY_LEN];
+        for _ in 0..MAX_DRAIN_PER_POLL {
+            match self.sock.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    let Some((info, game_port)) = decode_reply(&buf[..n]) else {
+                        continue;
+                    };
+                    let addr = SocketAddr::new(src.ip(), game_port);
+                    let probe_found = Found {
+                        info: info.clone(),
+                        addrs: vec![addr],
+                    };
+                    let key = dedup_key(&probe_found);
+                    if let Some((existing, seen)) = self.games.get_mut(&key) {
+                        existing.info = info;
+                        if !existing.addrs.contains(&addr) {
+                            existing.addrs.push(addr);
+                        }
+                        existing.addrs =
+                            rank_discovered_addrs(existing.addrs.iter().copied(), local_subnets);
+                        *seen = now;
+                    } else if self.games.len() < LISTED_MOST {
+                        self.games.insert(
+                            key,
+                            (
+                                Found {
+                                    info,
+                                    addrs: rank_discovered_addrs([addr], local_subnets),
+                                },
+                                now,
+                            ),
+                        );
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        self.games
+            .retain(|_, (_, seen)| now.duration_since(*seen) <= UDP_EXPIRE_AFTER);
+    }
+
+    fn values(&self) -> Vec<Found> {
+        self.games.values().map(|(f, _)| f.clone()).collect()
+    }
+}
+
+/// Browses for games over both mDNS and UDP LAN probes. Call [`Browser::poll`]
+/// regularly; it returns the current deduplicated list.
+pub struct Browser {
+    mdns: Option<MdnsBrowser>,
+    udp: Option<UdpBrowser>,
+    local_subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
+    warning: Option<String>,
+}
+
+impl Browser {
+    pub fn new() -> Result<Browser, String> {
+        nudge_windows_firewall();
+        let local_subnets = local_ipv4_subnets();
+        let mdns = MdnsBrowser::new();
+        let udp = UdpBrowser::new(DISCOVERY_PORT);
+        match (mdns, udp) {
+            (Ok(m), Ok(u)) => Ok(Browser {
+                mdns: Some(m),
+                udp: Some(u),
+                local_subnets,
+                warning: None,
+            }),
+            (Ok(m), Err(eu)) => Ok(Browser {
+                mdns: Some(m),
+                udp: None,
+                local_subnets,
+                warning: Some(format!("UDP broadcast unavailable ({eu}); using mDNS only")),
+            }),
+            (Err(em), Ok(u)) => Ok(Browser {
+                mdns: None,
+                udp: Some(u),
+                local_subnets,
+                warning: Some(format!("mDNS unavailable ({em}); using UDP broadcast only")),
+            }),
+            (Err(em), Err(eu)) => Err(format!("mDNS: {em}; UDP: {eu}")),
+        }
+    }
+
+    /// Non-fatal note if only one discovery backend is active.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    /// Clear cached entries and actively re-query both mDNS and UDP broadcast.
+    pub fn refresh(&mut self) {
+        self.local_subnets = local_ipv4_subnets();
+        if let Some(m) = self.mdns.as_mut() {
+            m.refresh();
+        }
+        if let Some(u) = self.udp.as_mut() {
+            u.refresh();
+        }
+    }
+
+    pub fn poll(&mut self) -> Vec<Found> {
+        let mut removed = Vec::new();
+        if let Some(m) = self.mdns.as_mut() {
+            removed = m.poll(&self.local_subnets);
+        }
+        if let Some(u) = self.udp.as_mut() {
+            for fp in removed {
+                u.remove_fingerprint(fp);
+            }
+            u.poll(&self.local_subnets);
+        }
+        let mdns_list: Vec<Found> = self
+            .mdns
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.games.values().cloned().collect());
+        let udp_list = self.udp.as_ref().map_or_else(Vec::new, UdpBrowser::values);
+        merge_found(&mdns_list, &udp_list)
     }
 }
 
@@ -264,6 +940,10 @@ mod tests {
         s.parse().unwrap()
     }
 
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
     #[test]
     fn home_networks_come_first() {
         let rank = |iface: &str, a: &str| reach_rank(iface, ip(a));
@@ -273,16 +953,126 @@ mod tests {
         assert!(rank("wlan0", "192.168.1.20") < rank("tailscale0", "100.101.1.2"));
         assert!(rank("tailscale0", "100.101.1.2") < rank("eth0", "fd00::5"));
         assert!(rank("eth0", "fd00::5") < rank("eth0", "2001:db8::5"));
-        // A container bridge's private address is last among IPv4.
+        // Container and VM bridges rank last.
         assert!(rank("docker0", "172.17.0.1") > rank("eth0", "2001:db8::5"));
+        assert!(rank("vEthernet (WSL)", "172.24.0.1") > rank("eth0", "2001:db8::5"));
     }
 
     #[test]
     fn the_default_port_goes_unsaid() {
-        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
-        assert_eq!(address_text(a("192.168.1.20:47430")), "192.168.1.20");
-        assert_eq!(address_text(a("192.168.1.20:5000")), "192.168.1.20:5000");
-        assert_eq!(address_text(a("[fd00::5]:47430")), "fd00::5");
-        assert_eq!(address_text(a("[fd00::5]:5000")), "[fd00::5]:5000");
+        assert_eq!(address_text(sa("192.168.1.20:47430")), "192.168.1.20");
+        assert_eq!(address_text(sa("192.168.1.20:5000")), "192.168.1.20:5000");
+        assert_eq!(address_text(sa("[fd00::5]:47430")), "fd00::5");
+        assert_eq!(address_text(sa("[fd00::5]:5000")), "[fd00::5]:5000");
+    }
+
+    #[test]
+    fn discovered_addrs_prefer_matching_subnet_over_virtual_bridges() {
+        let local = vec![(
+            Ipv4Addr::new(192, 168, 1, 50),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )];
+        let ranked = rank_discovered_addrs(
+            [
+                sa("169.254.10.2:47430"),
+                sa("172.17.0.1:47430"),
+                sa("100.64.0.9:47430"),
+                sa("192.168.1.20:47430"),
+                sa("[fe80::1]:47430"),
+                sa("[fd00::7]:47430"),
+            ],
+            &local,
+        );
+        assert_eq!(ranked[0], sa("192.168.1.20:47430"));
+        assert!(!ranked.contains(&sa("169.254.10.2:47430")));
+        assert!(!ranked.contains(&sa("[fe80::1]:47430")));
+        assert!(ranked.contains(&sa("[fd00::7]:47430")));
+    }
+
+    #[test]
+    fn udp_reply_round_trips_and_rejects_garbage() {
+        let info = GameInfo {
+            name: "Alex's game".into(),
+            major: proto::PROTOCOL_MAJOR,
+            ruleset: "standing".into(),
+            free: 2,
+            seats: 4,
+            fingerprint: Some(Fingerprint([0xAB; 32])),
+        };
+        let bytes = encode_reply(&info, 2, 47430);
+        let (decoded, port) = decode_reply(&bytes).expect("valid reply");
+        assert_eq!(decoded, info);
+        assert_eq!(port, 47430);
+
+        // Bad magic, truncated buffer, and zero port are all refused.
+        assert!(decode_reply(b"not a reply").is_none());
+        assert!(decode_reply(&bytes[..bytes.len() - 1]).is_none());
+        let zero_port = encode_reply(&info, 2, 0);
+        assert!(decode_reply(&zero_port).is_none());
+    }
+
+    #[test]
+    fn merge_deduplicates_by_fingerprint_and_prefers_udp_source_ip() {
+        let fp = Fingerprint([7u8; 32]);
+        let mdns = vec![Found {
+            info: GameInfo {
+                name: "Alex's game".into(),
+                major: proto::PROTOCOL_MAJOR,
+                ruleset: "standing".into(),
+                free: 3,
+                seats: 4,
+                fingerprint: Some(fp),
+            },
+            addrs: vec![sa("172.17.0.1:47430"), sa("192.168.1.20:47430")],
+        }];
+        let udp = vec![Found {
+            info: GameInfo {
+                name: "Alex's game".into(),
+                major: proto::PROTOCOL_MAJOR,
+                ruleset: "standing".into(),
+                free: 1,
+                seats: 4,
+                fingerprint: Some(fp),
+            },
+            addrs: vec![sa("192.168.1.20:47430")],
+        }];
+        let merged = merge_found(&mdns, &udp);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].info.free, 1);
+        assert_eq!(merged[0].addrs[0], sa("192.168.1.20:47430"));
+        assert_eq!(merged[0].addrs.len(), 2);
+    }
+
+    #[test]
+    fn udp_responder_and_browser_find_and_withdraw_on_loopback() {
+        let info = GameInfo {
+            name: "Loopback game".into(),
+            major: proto::PROTOCOL_MAJOR,
+            ruleset: "standing".into(),
+            free: 2,
+            seats: 4,
+            fingerprint: Some(Fingerprint([0x42; 32])),
+        };
+        let responder = UdpResponder::start(&info, 47430, sa("127.0.0.1:0")).unwrap();
+        let mut browser = UdpBrowser::new_for_targets(vec![responder.bound]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let found = loop {
+            browser.poll(&[]);
+            if let Some(f) = browser.values().into_iter().next() {
+                break f;
+            }
+            assert!(Instant::now() < deadline, "UDP probe did not resolve");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(found.info, info);
+        assert_eq!(found.addrs, vec![sa("127.0.0.1:47430")]);
+
+        // Closing open seats stops replies; refreshing drops the stale entry.
+        responder.set_open(0);
+        browser.refresh();
+        std::thread::sleep(Duration::from_millis(120));
+        browser.poll(&[]);
+        assert!(browser.values().is_empty());
     }
 }

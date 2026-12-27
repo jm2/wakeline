@@ -292,6 +292,8 @@ pub struct ServerHandle {
     clock: Arc<GameClock>,
     pub addr: Option<SocketAddr>,
     pub fingerprint: Option<Fingerprint>,
+    /// Non-fatal LAN discovery warning when advertising failed or degraded.
+    pub discovery_warning: Option<String>,
 }
 
 /// Start a server: the game loop, and the QUIC listener if `bind` is set.
@@ -302,6 +304,9 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
     let clock = Arc::new(GameClock::new());
     let (mut addr, mut fingerprint, mut net, mut net_stop) = (None, None, None, None);
     if let Some(bind) = cfg.bind {
+        if !bind.ip().is_loopback() {
+            discovery::nudge_windows_firewall();
+        }
         let (qcfg, fp) = tls::server_config()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -320,7 +325,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         fingerprint = Some(fp);
         net_stop = Some(stop_tx);
     }
-    let advert = match (cfg.advertise, addr) {
+    let (advert, discovery_warning) = match (cfg.advertise, addr) {
         (true, Some(a)) => {
             let info = GameInfo {
                 name: cfg.name.clone(),
@@ -330,9 +335,15 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
                 seats: cfg.max_riders,
                 fingerprint,
             };
-            discovery::advertise(&info, a.port()).ok()
+            match discovery::advertise(&info, a.port()) {
+                Ok(ad) => {
+                    let warn = ad.warning().map(str::to_string);
+                    (Some(ad), warn)
+                }
+                Err(e) => (None, Some(format!("LAN discovery couldn't start: {e}"))),
+            }
         }
-        _ => None,
+        _ => (None, None),
     };
     let (s, gclock) = (stop.clone(), clock.clone());
     let game = std::thread::Builder::new()
@@ -349,6 +360,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         clock,
         addr,
         fingerprint,
+        discovery_warning,
     })
 }
 
