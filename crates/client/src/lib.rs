@@ -31,6 +31,7 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::InputSystems;
 use bevy::input::keyboard::Key;
+use bevy::light::cluster::GlobalClusterSettings;
 use bevy::pbr::{DistanceFog, FogFalloff, PbrPlugin};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -40,7 +41,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, T
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy::render::view::NoIndirectDrawing;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
-use bevy::render::{RenderApp, RenderStartup, get_adreno_model, init_gpu_resource};
+use bevy::render::{RenderApp, RenderStartup, init_gpu_resource};
 use bevy::window::{AppLifecycle, WindowResolution};
 use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 #[cfg(target_os = "android")]
@@ -746,22 +747,41 @@ fn apply_settings(
     }
 }
 
-/// Whether this phone's GPU loses the draws Bevy makes for alpha-blended
-/// meshes. wgpu checks those draws' arguments on the GPU first, and Adreno
-/// 8xx phones on Qualcomm's driver come out of that with nothing to draw:
-/// the walls and the lattice vanished while opaque meshes, whose draws wgpu
-/// doesn't check, were fine (bevyengine/bevy#26405). Kept to the family seen
-/// to do it, as not every Adreno does.
-///
-/// `adreno` is [`get_adreno_model`]'s answer: nothing off Android, on other
-/// GPUs and on Mesa's driver, and 0 for a name like X1-85.
-fn loses_blended_draws(adreno: Option<u32>) -> bool {
-    adreno.is_some_and(|model| (800..900).contains(&model))
-}
-
 const ARM_VENDOR_ID: u32 = 0x13B5;
 const INTEL_VENDOR_ID: u32 = 0x8086;
 const POWERVR_VENDOR_ID: u32 = 0x1010;
+const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+/// ACPI vendor ID `"QCOM"` reported by Qualcomm GPUs on Windows DX12.
+const QUALCOMM_ACPI_VENDOR_ID: u32 = 0x4D4F_4351;
+
+fn is_mesa(driver: &str, driver_info: &str) -> bool {
+    driver.contains("Mesa") || driver_info.contains("Mesa")
+}
+
+/// Whether this adapter is running on Qualcomm's proprietary Adreno driver
+/// (Android or Windows ARM64, Vulkan or DX12) rather than Mesa's Turnip.
+///
+/// On Qualcomm's proprietary driver under Bevy 0.20 / wgpu 30.0.2:
+/// - `VALIDATION_INDIRECT_CALL` (kept on in release builds because Bevy's
+///   default `Backends::all()` includes DX12) makes `draw_indexed_indirect` /
+///   `multi_draw_indexed_indirect` draw nothing, hiding sorted alpha-blended
+///   meshes such as the lattice and translucent light walls
+///   (bevyengine/bevy#26405, gfx-rs/wgpu#11388).
+/// - `multi_draw_indexed_indirect_count` reads a stale zero count across
+///   wgpu's "Pre Pass" command-buffer boundary, making opaque meshes and
+///   shadows flicker or vanish (bevyengine/bevy#24777 on Windows ARM64
+///   Adreno X1-45, bevyengine/bevy#26928, gfx-rs/wgpu#11387).
+/// - GPU mesh preprocessing + GPU-generated indirect draws trigger GPU hangs /
+///   freezes in `vkQueueSubmit` / `vkQueuePresentKHR` (bevyengine/bevy#26691),
+///   which disappear with CPU preprocessing and direct draws.
+/// - On Windows ARM64, Bevy also enables GPU light clustering (disabled on
+///   Android), which issues two `draw_indexed_indirect` passes and a per-frame
+///   staging-buffer readback even with no point or spot lights.
+fn is_qualcomm_proprietary(vendor: u32, name: &str, driver: &str, driver_info: &str) -> bool {
+    let qualcomm =
+        matches!(vendor, QUALCOMM_VENDOR_ID | QUALCOMM_ACPI_VENDOR_ID) || name.contains("Adreno");
+    qualcomm && !is_mesa(driver, driver_info) && !driver.eq_ignore_ascii_case("turnip")
+}
 
 /// Whether this GPU/driver needs Bevy's GPU mesh preprocessing disabled:
 ///
@@ -781,9 +801,13 @@ const POWERVR_VENDOR_ID: u32 = 0x1010;
 ///   and misses newer parts such as Pixel 11's `"PowerVR C-Series CXTP-48-1536
 ///   MC1"` (bevyengine/bevy#25788), letting GPU culling compile
 ///   `mesh_preprocess.wesl` and abort inside `libufwriter.so` before frame 1.
+/// - Qualcomm Adreno GPUs on Qualcomm's proprietary driver (Windows ARM64
+///   Snapdragon X1-45/X1-85 and Android Adreno 7xx/8xx): avoids dropped
+///   indirect draws, stale indirect counts, and GPU hangs
+///   (bevyengine/bevy#24777, #26405, #26691, #26928).
 ///
 /// Our scenes have at most a few hundred meshes, so CPU mesh preprocessing has
-/// negligible cost while keeping all three families off those compute pipelines.
+/// negligible cost while keeping these drivers off those compute/indirect paths.
 fn disables_gpu_preprocessing(
     android: bool,
     vendor: u32,
@@ -791,11 +815,11 @@ fn disables_gpu_preprocessing(
     driver: &str,
     driver_info: &str,
 ) -> bool {
-    let intel_mesa =
-        vendor == INTEL_VENDOR_ID && (driver.contains("Mesa") || driver_info.contains("Mesa"));
+    let intel_mesa = vendor == INTEL_VENDOR_ID && is_mesa(driver, driver_info);
     let android_mali = android && (vendor == ARM_VENDOR_ID || name.contains("Mali"));
     let android_powervr = android && (vendor == POWERVR_VENDOR_ID || name.contains("PowerVR"));
-    intel_mesa || android_mali || android_powervr
+    let qualcomm = is_qualcomm_proprietary(vendor, name, driver, driver_info);
+    intel_mesa || android_mali || android_powervr || qualcomm
 }
 
 /// Forces CPU mesh preprocessing on GPUs where GPU preprocessing flickers or
@@ -847,6 +871,7 @@ fn spawn_camera(
     mut commands: Commands,
     settings: Res<Settings>,
     gpu: Res<RenderAdapterInfo>,
+    cluster_settings: Option<ResMut<GlobalClusterSettings>>,
     shot: Option<ResMut<Shot>>,
     mut images: ResMut<Assets<Image>>,
 ) {
@@ -903,9 +928,15 @@ fn spawn_camera(
     if !settings.bloom {
         cam.remove::<Bloom>();
     }
-    if loses_blended_draws(get_adreno_model(&gpu)) {
-        info!("{}: drawing directly, as it loses indirect draws", gpu.name);
+    if is_qualcomm_proprietary(gpu.vendor, &gpu.name, &gpu.driver, &gpu.driver_info) {
+        info!(
+            "{} ({:?}): disabling indirect drawing and GPU light clustering",
+            gpu.name, gpu.backend
+        );
         cam.insert(NoIndirectDrawing);
+        if let Some(mut cluster_settings) = cluster_settings {
+            cluster_settings.gpu_clustering = None;
+        }
     }
     let id = cam.id();
     commands.insert_resource(hud::UiCamera(id));
@@ -964,17 +995,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_adreno_8xx_phones_draw_directly() {
-        for model in [830, 840] {
-            assert!(loses_blended_draws(Some(model)), "Adreno {model}");
+    fn qualcomm_proprietary_drivers_disable_indirect_and_gpu_clustering() {
+        for (vendor, name, driver, info) in [
+            (
+                QUALCOMM_VENDOR_ID,
+                "Qualcomm(R) Adreno(TM) X1-85 GPU",
+                "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+                "Driver Build: b3549aaa68, Compiler Version: E031.50.36.00",
+            ),
+            (
+                QUALCOMM_VENDOR_ID,
+                "Qualcomm(R) Adreno(TM) X1-45 GPU",
+                "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+                "Driver Build: b3549aaa68",
+            ),
+            (
+                QUALCOMM_ACPI_VENDOR_ID,
+                "Qualcomm(R) Adreno(TM) X1-85 GPU",
+                "31.0.170.0",
+                "",
+            ),
+            (
+                QUALCOMM_VENDOR_ID,
+                "Adreno (TM) 840",
+                "Qualcomm Technologies Inc.",
+                "512.762.0",
+            ),
+            (
+                QUALCOMM_VENDOR_ID,
+                "Adreno (TM) 830",
+                "Qualcomm Adreno Vulkan Driver",
+                "Driver Build: 0603ba43d2",
+            ),
+            (
+                QUALCOMM_VENDOR_ID,
+                "Adreno (TM) 740",
+                "Qualcomm Technologies Inc.",
+                "0837.0.9",
+            ),
+        ] {
+            assert!(
+                is_qualcomm_proprietary(vendor, name, driver, info),
+                "qualcomm proprietary {vendor:#x} {name}"
+            );
         }
-        assert!(!loses_blended_draws(None), "not Android, or not Adreno");
-        assert!(!loses_blended_draws(Some(0)), "named, like X1-85");
-        assert!(!loses_blended_draws(Some(740)), "not reported");
+
+        // Linux Mesa Turnip and non-Qualcomm GPUs keep indirect drawing.
+        for (vendor, name, driver, info) in [
+            (
+                QUALCOMM_VENDOR_ID,
+                "Adreno (TM) 740",
+                "turnip",
+                "Mesa 26.2.6",
+            ),
+            (QUALCOMM_VENDOR_ID, "Turnip Adreno (TM) X1-85", "Turnip", ""),
+            (0x1002, "AMD Radeon RX 6400", "radv", "Mesa 26.2.6"),
+            (INTEL_VENDOR_ID, "Intel(R) Iris(R) Xe Graphics", "Intel", ""),
+            (0x1414, "Microsoft Basic Render Driver", "10.0.26100.0", ""),
+        ] {
+            assert!(
+                !is_qualcomm_proprietary(vendor, name, driver, info),
+                "should not match {vendor:#x} {name} {driver} ({info})"
+            );
+        }
     }
 
     #[test]
-    fn intel_mesa_and_android_mali_powervr_disable_gpu_preprocessing() {
+    fn affected_gpus_disable_gpu_preprocessing() {
         // Desktop Intel Mesa (ANV)
         assert!(disables_gpu_preprocessing(
             false,
@@ -1027,16 +1114,45 @@ mod tests {
             );
         }
 
-        // Other GPUs (desktop AMD, Qualcomm Adreno, software Lavapipe) stay enabled.
+        // Qualcomm proprietary Adreno (Windows ARM64 and Android)
         for (android, vendor, name, driver, info) in [
             (
+                false,
+                QUALCOMM_VENDOR_ID,
+                "Qualcomm(R) Adreno(TM) X1-85 GPU",
+                "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+                "Driver Build: b3549aaa68",
+            ),
+            (
+                false,
+                QUALCOMM_ACPI_VENDOR_ID,
+                "Qualcomm(R) Adreno(TM) X1-85 GPU",
+                "31.0.170.0",
+                "",
+            ),
+            (
                 true,
-                0x5143,
+                QUALCOMM_VENDOR_ID,
                 "Adreno (TM) 840",
                 "Qualcomm Technologies Inc.",
                 "512.762.0",
             ),
-            (false, 0x5143, "Adreno (TM) 740", "turnip", "Mesa 26.2.6"),
+        ] {
+            assert!(
+                disables_gpu_preprocessing(android, vendor, name, driver, info),
+                "qualcomm android={android} {vendor:#x} {name}"
+            );
+        }
+
+        // Other GPUs (Mesa Turnip, desktop AMD, software Lavapipe) stay enabled.
+        for (android, vendor, name, driver, info) in [
+            (
+                false,
+                QUALCOMM_VENDOR_ID,
+                "Adreno (TM) 740",
+                "turnip",
+                "Mesa 26.2.6",
+            ),
             (false, 0x1002, "AMD Radeon RX 6400", "radv", "Mesa 26.2.6"),
             (
                 true,

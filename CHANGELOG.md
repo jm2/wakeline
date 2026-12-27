@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Windows ARM64 and Android: disable GPU mesh preprocessing, indirect drawing,
+  and GPU light clustering on Qualcomm's proprietary Adreno drivers (including
+  Snapdragon X1-45/X1-85 on Windows 11 ARM64 and Adreno 7xx/8xx on Android),
+  fixing missing alpha-blended grid/wall draws, flickering meshes, and GPU
+  freezes under Bevy 0.20 / wgpu 30 (`bevyengine/bevy#24777`, `#26405`,
+  `#26691`, `#26928`, `gfx-rs/wgpu#11387`, `#11388`).
 - Android: disable Bevy's GPU mesh preprocessing on Arm Mali/Immortalis and
   Imagination PowerVR GPUs, avoiding startup shader-compiler crashes in Bevy
   0.20 / wgpu 30 on Pixel 8/9/9a (Mali-G715, `gfx-rs/wgpu#10290`) and Pixel
