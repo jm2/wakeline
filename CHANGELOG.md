@@ -7,10 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-27
+
+This is the first release whose Android package is signed with Wakeline's
+permanent project signing key. Android won't install it over 0.1.0, 0.1.1
+or 0.1.2 (which were signed with one-off keys): uninstall the previous
+version first, and future releases will update in place.
+
 ### Fixed
 
 - Starting a new race or restarting the menu backdrop after riders had crashed
   no longer leaves those riders' wake colors invisible until their next round.
+
+### Changed
+
+- Updated dependencies, including `mdns-sd` 0.23.1 (mDNS discovery and
+  conflict-handling fixes) and `jni` 0.22.5 (Android JNI string-decoding and
+  binding fixes).
 
 ## [0.1.2] - 2026-12-23
 
@@ -66,7 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks every match it is sent before following it. Names and other text
   from the network are cleaned before they are shown.
 
-[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/jm2/wakeline/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/jm2/wakeline/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/jm2/wakeline/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jm2/wakeline/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jm2/wakeline/releases/tag/v0.1.0
