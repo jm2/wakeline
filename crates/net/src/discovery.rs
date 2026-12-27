@@ -1230,17 +1230,24 @@ mod tests {
             addrs: stale_addrs,
         });
 
-        // Give the responder time to reply to the initial probe, then poll once
-        // while the capped stale addresses are still present.
+        // Wait until the responder's reply is queued in the socket buffer
+        // without polling, then call poll() once so stale addresses and the
+        // fresh reply compete in the same poll.
         let deadline = Instant::now() + Duration::from_secs(2);
-        let found = loop {
-            std::thread::sleep(Duration::from_millis(40));
-            browser.poll(&local);
-            if let Some(f) = browser.values().into_iter().next() {
-                break f;
+        let mut peek = [0u8; MAX_REPLY_LEN];
+        loop {
+            match browser.sock.peek_from(&mut peek) {
+                Ok(_) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "UDP reply was not queued");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("peek_from failed: {e}"),
             }
-            assert!(Instant::now() < deadline, "fresh UDP reply was dropped");
-        };
-        assert_eq!(found.addrs, vec![sa("127.0.0.1:47430")]);
+        }
+        browser.poll(&local);
+        let found = browser.values();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].addrs, vec![sa("127.0.0.1:47430")]);
     }
 }
