@@ -23,8 +23,9 @@ use std::ptr;
 
 use bevy::app::SubApp;
 use bevy::prelude::*;
-use bevy::render::Render;
 use bevy::render::view::{ExtractedWindow, SurfaceData, prepare_windows};
+use bevy::render::{Extract, ExtractSchedule, Render};
+use bevy::window::WindowFocused;
 
 const WH_GETMESSAGE: i32 = 3;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -150,6 +151,25 @@ impl Drop for DxgiAltEnterGuard {
     }
 }
 
+/// Set during `ExtractSchedule` whenever any window regains focus.
+///
+/// Reinstalling on focus gain closes the gap where `prepare_windows`
+/// reconfigures a swapchain on `CurrentSurfaceTexture::Outdated` (e.g.
+/// monitor wake, HDR/display switch, DWM reset) without `size_changed` or
+/// `present_mode_changed`, which can re-register DXGI's `WH_GETMESSAGE` hook
+/// ahead of ours before the user returns and presses `Alt+Enter`.
+#[derive(Resource, Default)]
+struct FocusRegained(bool);
+
+fn extract_window_focus_regained(
+    mut events: Extract<MessageReader<WindowFocused>>,
+    mut regained: ResMut<FocusRegained>,
+) {
+    if events.read().any(|e| e.focused) {
+        regained.0 = true;
+    }
+}
+
 /// Registers the main-thread `WH_GETMESSAGE` guard on `render_app`.
 ///
 /// Only called after pipelined rendering has been disabled, so `RenderApp`
@@ -157,25 +177,31 @@ impl Drop for DxgiAltEnterGuard {
 /// runs on the exact thread that owns the window.
 pub(crate) fn install_dxgi_alt_enter_guard(render_app: &mut SubApp) {
     render_app
+        .init_resource::<FocusRegained>()
         .world_mut()
         .insert_non_send(DxgiAltEnterGuard::default());
-    render_app.add_systems(
-        Render,
-        keep_dxgi_alt_enter_hook_first.after(prepare_windows),
-    );
+    render_app
+        .add_systems(ExtractSchedule, extract_window_focus_regained)
+        .add_systems(
+            Render,
+            keep_dxgi_alt_enter_hook_first.after(prepare_windows),
+        );
 }
 
 /// Ensures our `WH_GETMESSAGE` hook sits ahead of DXGI's hook after swapchain
-/// creation and after any surface reconfiguration.
+/// creation, reconfiguration, or focus regain.
 fn keep_dxgi_alt_enter_hook_first(
     mut guard: NonSendMut<DxgiAltEnterGuard>,
+    mut focus_regained: ResMut<FocusRegained>,
     windows: Query<(&ExtractedWindow, Has<SurfaceData>)>,
     added_surfaces: Query<(), Added<SurfaceData>>,
 ) {
     if !windows.iter().any(|(_, has_surface)| has_surface) {
         return;
     }
-    let reconfigured = !added_surfaces.is_empty()
+    let focus = std::mem::take(&mut focus_regained.0);
+    let reconfigured = focus
+        || !added_surfaces.is_empty()
         || windows
             .iter()
             .any(|(w, _)| w.size_changed || w.present_mode_changed);

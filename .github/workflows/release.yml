@@ -202,7 +202,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:111099b6eb3dab58357243adadd105d897457245c735dda9f81e58e95622b766 # freedesktop-26.08, 2026-12-18
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08@sha256:218bdea6fb192f190fbbe85c6012cf527e9f5765df99c3997ee0aa3732122383 # freedesktop-26.08, 2026-12-27
       options: --privileged
     strategy:
       matrix:
@@ -556,7 +556,7 @@ jobs:
     needs: [prepare, notices]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    container: archlinux:base-devel@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a # base-devel, 2026-12-18
+    container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36 # base-devel, 2026-12-27
     steps:
       - name: Install build dependencies
         run: >-

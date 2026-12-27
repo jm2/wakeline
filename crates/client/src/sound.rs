@@ -422,18 +422,29 @@ pub fn play(
     }
 }
 
-/// The volume setting, on a curve that sounds even across its steps.
-pub fn volume(settings: Res<Settings>, global: Option<ResMut<GlobalVolume>>) {
+/// The volume setting, on a curve that sounds even across its steps, muted
+/// while the app is suspended in the background.
+pub fn volume(
+    settings: Res<Settings>,
+    suspended: Res<crate::Suspended>,
+    global: Option<ResMut<GlobalVolume>>,
+) {
     let Some(mut global) = global else { return };
-    if settings.is_changed() {
-        let v = f32::from(settings.volume) / 10.0;
-        global.volume = Volume::Linear(v * v);
+    if settings.is_changed() || suspended.is_changed() {
+        let v = if suspended.0 {
+            0.0
+        } else {
+            let s = f32::from(settings.volume) / 10.0;
+            s * s
+        };
+        global.volume = Volume::Linear(v);
     }
 }
 
 /// The engine follows your speed, and grinding a wall makes it louder.
+/// Silent while paused or reconnecting.
 pub fn engine_hum(s: Res<Session>, mut sinks: Query<&mut AudioSink, With<EngineHum>>) {
-    let mine = s.you().and_then(|p| {
+    let mine = (!s.held()).then(|| s.you()).flatten().and_then(|p| {
         let w = s.world()?;
         let c = w.cycles.get(usize::from(p))?;
         let on = c.alive && matches!(w.phase, Phase::Race | Phase::Countdown { .. });
