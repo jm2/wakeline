@@ -759,23 +759,52 @@ fn loses_blended_draws(adreno: Option<u32>) -> bool {
     adreno.is_some_and(|model| (800..900).contains(&model))
 }
 
+const ARM_VENDOR_ID: u32 = 0x13B5;
 const INTEL_VENDOR_ID: u32 = 0x8086;
+const POWERVR_VENDOR_ID: u32 = 0x1010;
 
-/// Whether this GPU flickers under Bevy's GPU mesh preprocessing. Intel GPUs
-/// on Mesa's ANV driver (seen on an Alder Lake-U Iris Xe, Mesa 26.2.6) flicker
-/// meshes and overlapping wakes with GPU preprocessing on
-/// (bevyengine/bevy#22202, bevyengine/bevy#21739), and render cleanly when
-/// mesh instances are built on the CPU instead.
-fn flickers_gpu_preprocessing(vendor: u32, driver: &str, driver_info: &str) -> bool {
-    vendor == INTEL_VENDOR_ID && (driver.contains("Mesa") || driver_info.contains("Mesa"))
+/// Whether this GPU/driver needs Bevy's GPU mesh preprocessing disabled:
+///
+/// - Intel GPUs on Mesa's ANV driver (seen on an Alder Lake-U Iris Xe, Mesa
+///   26.2.6) flicker meshes and overlapping wakes with GPU preprocessing on
+///   (bevyengine/bevy#22202, bevyengine/bevy#21739), and render cleanly when
+///   mesh instances are built on the CPU instead.
+/// - Arm Mali/Immortalis GPUs on Android: Bevy 0.20 enables GPU culling on
+///   Mali drivers >= r48 and unconditionally compiles `occlusion_culling.wesl`
+///   (`textureLoad` on a function-parameter texture) and `downsample_depth.wesl`
+///   at startup. `wgpu-hal` 30.0.2 misdetects `robust_image_access` as false
+///   when `VK_EXT_robustness2` reports `robust_image_access2 = 0`
+///   (gfx-rs/wgpu#10290), so Naga emits `OpImageQueryLevels` on that parameter
+///   and segfaults the Mali-G715 r54 SPIR-V compiler on startup.
+/// - Imagination PowerVR GPUs on Android: Bevy 0.20's Pixel 10 carve-out
+///   matches only the exact `"PowerVR D-Series DXT-48-1536 MC1"` adapter name
+///   and misses newer parts such as Pixel 11's `"PowerVR C-Series CXTP-48-1536
+///   MC1"` (bevyengine/bevy#25788), letting GPU culling compile
+///   `mesh_preprocess.wesl` and abort inside `libufwriter.so` before frame 1.
+///
+/// Our scenes have at most a few hundred meshes, so CPU mesh preprocessing has
+/// negligible cost while keeping all three families off those compute pipelines.
+fn disables_gpu_preprocessing(
+    android: bool,
+    vendor: u32,
+    name: &str,
+    driver: &str,
+    driver_info: &str,
+) -> bool {
+    let intel_mesa =
+        vendor == INTEL_VENDOR_ID && (driver.contains("Mesa") || driver_info.contains("Mesa"));
+    let android_mali = android && (vendor == ARM_VENDOR_ID || name.contains("Mali"));
+    let android_powervr = android && (vendor == POWERVR_VENDOR_ID || name.contains("PowerVR"));
+    intel_mesa || android_mali || android_powervr
 }
 
-/// Forces CPU mesh preprocessing on GPUs where GPU preprocessing flickers.
-/// Must finish after `RenderPlugin` (so [`RenderAdapterInfo`] is present) and
-/// before [`PbrPlugin`] (so `MeshRenderPlugin` and `GpuMeshPreprocessPlugin`
-/// both see [`GpuPreprocessingMode::None`]); also re-applies in
-/// [`RenderStartup`] after `BatchingPlugin`'s [`init_gpu_resource`] so startup
-/// and render-device recovery don't restore GPU culling.
+/// Forces CPU mesh preprocessing on GPUs where GPU preprocessing flickers or
+/// crashes shader compilation. Must finish after `RenderPlugin` (so
+/// [`RenderAdapterInfo`] is present) and before [`PbrPlugin`] (so
+/// `MeshRenderPlugin` and `GpuMeshPreprocessPlugin` both see
+/// [`GpuPreprocessingMode::None`]); also re-applies in [`RenderStartup`] after
+/// `BatchingPlugin`'s [`init_gpu_resource`] so startup and render-device
+/// recovery don't restore GPU culling.
 struct CpuMeshPreprocessingWorkaround;
 
 impl Plugin for CpuMeshPreprocessingWorkaround {
@@ -788,7 +817,13 @@ impl Plugin for CpuMeshPreprocessingWorkaround {
         let Some(gpu) = render_app.world().get_resource::<RenderAdapterInfo>() else {
             return;
         };
-        if !flickers_gpu_preprocessing(gpu.vendor, &gpu.driver, &gpu.driver_info) {
+        if !disables_gpu_preprocessing(
+            cfg!(target_os = "android"),
+            gpu.vendor,
+            &gpu.name,
+            &gpu.driver,
+            &gpu.driver_info,
+        ) {
             return;
         }
         info!(
@@ -939,31 +974,81 @@ mod tests {
     }
 
     #[test]
-    fn only_intel_mesa_disables_gpu_preprocessing() {
-        assert!(flickers_gpu_preprocessing(
+    fn intel_mesa_and_android_mali_powervr_disable_gpu_preprocessing() {
+        // Desktop Intel Mesa (ANV)
+        assert!(disables_gpu_preprocessing(
+            false,
             INTEL_VENDOR_ID,
+            "Intel(R) Graphics (ADL GT2)",
             "Intel open-source Mesa driver",
             "Mesa 26.2.6 (git-9e05047537)",
         ));
-        assert!(flickers_gpu_preprocessing(
+        assert!(disables_gpu_preprocessing(
+            false,
             INTEL_VENDOR_ID,
+            "Intel(R) Graphics",
             "anv",
             "Mesa 25.0.0",
         ));
-        assert!(!flickers_gpu_preprocessing(
+        assert!(!disables_gpu_preprocessing(
+            false,
             INTEL_VENDOR_ID,
+            "Intel(R) Iris(R) Xe Graphics",
             "Intel Corporation",
             "101.6078",
         ));
-        for (vendor, driver, info) in [
-            (0x5143, "Qualcomm Technologies Inc.", "512.762.0"),
-            (0x5143, "turnip", "Mesa 26.2.6"),
-            (0x1002, "radv", "Mesa 26.2.6"),
-            (0x10005, "llvmpipe", "Mesa 26.2.6 (LLVM 20.1.2)"),
+
+        // Android Arm Mali / Immortalis and Imagination PowerVR (Pixel 6-11)
+        for (vendor, name, driver, info) in [
+            (ARM_VENDOR_ID, "Mali-G715", "ARM", "v1.r54p2-00eac0"),
+            (ARM_VENDOR_ID, "Mali-G78", "ARM", "v1.r49p0"),
+            (ARM_VENDOR_ID, "Immortalis-G720 MC12", "ARM", "v1.r52p0"),
+            (
+                POWERVR_VENDOR_ID,
+                "PowerVR D-Series DXT-48-1536 MC1",
+                "PowerVR D-Series Vulkan Driver",
+                "24.3@6660496",
+            ),
+            (
+                POWERVR_VENDOR_ID,
+                "PowerVR C-Series CXTP-48-1536 MC1",
+                "PowerVR C-Series Vulkan Driver",
+                "25.3@6908880",
+            ),
         ] {
             assert!(
-                !flickers_gpu_preprocessing(vendor, driver, info),
-                "{vendor:#x} {driver} ({info})"
+                disables_gpu_preprocessing(true, vendor, name, driver, info),
+                "android {vendor:#x} {name}"
+            );
+            // Off Android (e.g. desktop Linux PanVK), keep GPU preprocessing.
+            assert!(
+                !disables_gpu_preprocessing(false, vendor, name, driver, info),
+                "non-android {vendor:#x} {name}"
+            );
+        }
+
+        // Other GPUs (desktop AMD, Qualcomm Adreno, software Lavapipe) stay enabled.
+        for (android, vendor, name, driver, info) in [
+            (
+                true,
+                0x5143,
+                "Adreno (TM) 840",
+                "Qualcomm Technologies Inc.",
+                "512.762.0",
+            ),
+            (false, 0x5143, "Adreno (TM) 740", "turnip", "Mesa 26.2.6"),
+            (false, 0x1002, "AMD Radeon RX 6400", "radv", "Mesa 26.2.6"),
+            (
+                true,
+                0x10005,
+                "llvmpipe",
+                "llvmpipe",
+                "Mesa 26.2.6 (LLVM 20.1.2)",
+            ),
+        ] {
+            assert!(
+                !disables_gpu_preprocessing(android, vendor, name, driver, info),
+                "android={android} {vendor:#x} {name} {driver} ({info})"
             );
         }
     }
