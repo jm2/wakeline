@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Windows ARM64: prevent DXGI from hijacking `Alt+Enter` into exclusive
+  fullscreen and deadlocking on minimize or focus loss (including with
+  `--pipelined`) when running on Qualcomm's proprietary Adreno Vulkan driver
+  (which creates its DXGI swapchain without
+  `MakeWindowAssociation(DXGI_MWA_NO_ALT_ENTER)`), by guarding `Alt+Enter`
+  ahead of DXGI's `WH_GETMESSAGE` hook and keeping rendering on the window
+  thread.
 - Windows ARM64 and Android: disable GPU mesh preprocessing, indirect drawing,
   and GPU light clustering on Qualcomm's proprietary Adreno drivers (including
   Snapdragon X1-45/X1-85 on Windows 11 ARM64 and Adreno 7xx/8xx on Android),
