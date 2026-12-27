@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builds (`bevyengine/bevy#26405`), where DX12 cannot be selected.
 - Silence the looping engine hum when a match is paused or reconnecting, and
   mute audio while the app is suspended in the background on Android.
+- Android: record fatal panics and `wgpu` `RenderError`s in Android's crash
+  buffer and native tombstones instead of silently exiting via `EXIT_SELF`.
 
 ## [0.1.3] - 2026-12-27
 

@@ -3,9 +3,92 @@
 //! app has no Java code of its own (NativeActivity), so the calls go to
 //! the platform's classes directly.
 
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::sync::{Once, OnceLock};
+
 use bevy::android::{ANDROID_APP, android_activity::AndroidApp};
+use bevy::app::AppExit;
 use jni::objects::{Global, JObject};
 use jni::{Env, JValue, jni_sig, jni_str};
+
+const ANDROID_LOG_FATAL: c_int = 7;
+const LOG_ID_CRASH: c_int = 4;
+const LOG_TAG: &CStr = c"wakeline";
+const MAX_FATAL_BYTES: usize = 2048;
+
+static CRASH_HOOK: Once = Once::new();
+static FIRST_FATAL: OnceLock<String> = OnceLock::new();
+
+// Public NDK APIs in liblog and bionic libc (available since API 21/26).
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    fn __android_log_buf_write(
+        log_id: c_int,
+        prio: c_int,
+        tag: *const c_char,
+        text: *const c_char,
+    ) -> c_int;
+}
+
+unsafe extern "C" {
+    fn android_set_abort_message(msg: *const c_char);
+}
+
+/// Truncates `msg` on a UTF-8 boundary and strips interior NULs so it fits
+/// Android's logcat and bionic abort-message buffers.
+fn sanitize_for_c(msg: &str) -> CString {
+    let mut bytes = Vec::with_capacity(msg.len().min(MAX_FATAL_BYTES + 3));
+    let mut truncated = false;
+    for ch in msg.chars() {
+        let ch = if ch == '\0' { ' ' } else { ch };
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf).as_bytes();
+        if bytes.len() + encoded.len() > MAX_FATAL_BYTES {
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(encoded);
+    }
+    if truncated {
+        bytes.extend_from_slice(b"...");
+    }
+    CString::new(bytes).expect("NUL bytes were stripped above")
+}
+
+/// Records a fatal panic or renderer error in Android's logcat (`main` and
+/// `crash` buffers) and saves the first root-cause message so [`ExitGuard`]
+/// can pass it to bionic's `android_set_abort_message` before aborting.
+pub fn record_fatal(msg: &str) {
+    let _ = FIRST_FATAL.set(msg.to_owned());
+    let c_msg = sanitize_for_c(msg);
+    // Safety: LOG_TAG and c_msg are valid NUL-terminated C strings.
+    unsafe {
+        __android_log_write(ANDROID_LOG_FATAL, LOG_TAG.as_ptr(), c_msg.as_ptr());
+        // LOG_ID_CRASH persists for days in bug reports instead of rotating out
+        // in ~90 s like LOG_ID_MAIN; ignore -EPERM if restricted on a device.
+        __android_log_buf_write(
+            LOG_ID_CRASH,
+            ANDROID_LOG_FATAL,
+            LOG_TAG.as_ptr(),
+            c_msg.as_ptr(),
+        );
+    }
+}
+
+/// Installs a process-wide panic hook once so panics on any thread (including
+/// Bevy's render thread) are persisted before [`ExitGuard`] terminates the app.
+pub fn install_crash_reporting() {
+    CRASH_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("<unnamed>");
+            record_fatal(&format!("panic on thread '{name}': {info}"));
+            prev(info);
+        }));
+    });
+}
 
 /// Android filters multicast out of Wi-Fi traffic to save power unless an
 /// app holds one of these, and mDNS is multicast (ADR 0008). Dropping it
@@ -304,8 +387,9 @@ pub fn is_finishing() -> bool {
     .unwrap_or(false)
 }
 
-/// Removes the Android task from desktop taskbars/Recents and exits the process
-/// when dropped (both on normal exit and if `client::run` unwinds on panic).
+/// Removes the Android task from desktop taskbars/Recents and terminates the
+/// process when dropped (both on normal exit and if `client::run` panics or
+/// returns [`AppExit::Error`]).
 ///
 /// Simply returning from `android_main` (or unwinding into `android-activity`'s
 /// `catch_unwind`) calls `Activity.finish()`, leaving a dead task in desktop
@@ -313,15 +397,55 @@ pub fn is_finishing() -> bool {
 /// Android unfreezes that process where Bevy's `ANDROID_APP` (`OnceLock`) still
 /// holds the destroyed first activity and `winit` panics trying to create a
 /// second `EventLoop`, trapping the app in a relaunch crash loop.
-pub struct ExitGuard;
+///
+/// On fatal failures, this sets bionic's abort message and calls `abort()`
+/// after removing the task so `debuggerd` preserves the exact panic or
+/// `RenderError` in `LOG_ID_CRASH` and a native tombstone.
+#[derive(Default)]
+pub struct ExitGuard {
+    exit_error: bool,
+}
 
-impl Drop for ExitGuard {
-    fn drop(&mut self) {
-        finish_and_exit(if std::thread::panicking() { 1 } else { 0 });
+impl ExitGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_exit(&mut self, exit: AppExit) {
+        if exit.is_error() {
+            self.exit_error = true;
+        }
     }
 }
 
-fn finish_and_exit(code: i32) -> ! {
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let failed = std::thread::panicking() || self.exit_error;
+        if failed {
+            let msg = FIRST_FATAL.get().map(String::as_str).unwrap_or_else(|| {
+                let fallback = if std::thread::panicking() {
+                    "panic on android_main"
+                } else {
+                    "Bevy exited with AppExit::Error"
+                };
+                record_fatal(fallback);
+                fallback
+            });
+            let c_msg = sanitize_for_c(msg);
+            // Safety: c_msg is NUL-terminated; bionic copies it immediately so
+            // debuggerd writes it into LOG_ID_CRASH and the native tombstone.
+            unsafe {
+                android_set_abort_message(c_msg.as_ptr());
+            }
+            finish_and_remove_task();
+            std::process::abort();
+        }
+        finish_and_remove_task();
+        std::process::exit(0);
+    }
+}
+
+fn finish_and_remove_task() {
     if let Some(app) = ANDROID_APP.get() {
         // Safety: the process's JavaVM, which lives as long as the process.
         let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
@@ -344,5 +468,4 @@ fn finish_and_exit(code: i32) -> ! {
             bevy::log::warn!("Couldn't remove the Android task: {e}");
         }
     }
-    std::process::exit(code);
 }
