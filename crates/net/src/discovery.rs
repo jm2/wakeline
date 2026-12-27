@@ -856,6 +856,13 @@ impl UdpBrowser {
         }
     }
 
+    fn expire_entries(&mut self, now: Instant, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) {
+        for entry in &mut self.games {
+            entry.expire(now, local_subnets);
+        }
+        self.games.retain(|e| !e.addrs.is_empty());
+    }
+
     fn poll(&mut self, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) {
         let now = Instant::now();
         if self
@@ -864,6 +871,9 @@ impl UdpBrowser {
         {
             self.send_probes();
         }
+        // Expire stale addresses and hosts before draining new replies so
+        // expired entries cannot occupy the per-host or total caps.
+        self.expire_entries(now, local_subnets);
         let mut buf = [0u8; MAX_REPLY_LEN];
         for _ in 0..MAX_DRAIN_PER_POLL {
             match self.sock.recv_from(&mut buf) {
@@ -878,10 +888,6 @@ impl UdpBrowser {
                 Err(_) => break,
             }
         }
-        for entry in &mut self.games {
-            entry.expire(now, local_subnets);
-        }
-        self.games.retain(|e| !e.addrs.is_empty());
     }
 
     fn values(&self) -> Vec<Found> {
@@ -1191,5 +1197,50 @@ mod tests {
             );
         }
         assert_eq!(entry.addrs.len(), MAX_ADDRS_PER_GAME);
+    }
+
+    #[test]
+    fn udp_browser_expires_stale_addrs_before_admitting_fresh_reply() {
+        let fp = Fingerprint([0x77; 32]);
+        let info = GameInfo {
+            name: "Rehomed host".into(),
+            major: proto::PROTOCOL_MAJOR,
+            ruleset: "standing".into(),
+            free: 2,
+            seats: 4,
+            fingerprint: Some(fp),
+        };
+        let responder = UdpResponder::start(&info, 47430, sa("127.0.0.1:0")).unwrap();
+        let mut browser = UdpBrowser::new_for_targets(vec![responder.bound]).unwrap();
+        let local = vec![(
+            Ipv4Addr::new(192, 168, 1, 50),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )];
+        let stale = Instant::now() - UDP_EXPIRE_AFTER - Duration::from_secs(1);
+        let stale_addrs = (1..=MAX_ADDRS_PER_GAME as u8)
+            .map(|i| {
+                (
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, i)), 47430),
+                    stale,
+                )
+            })
+            .collect();
+        browser.games.push(UdpEntry {
+            info: info.clone(),
+            addrs: stale_addrs,
+        });
+
+        // Give the responder time to reply to the initial probe, then poll once
+        // while the capped stale addresses are still present.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let found = loop {
+            std::thread::sleep(Duration::from_millis(40));
+            browser.poll(&local);
+            if let Some(f) = browser.values().into_iter().next() {
+                break f;
+            }
+            assert!(Instant::now() < deadline, "fresh UDP reply was dropped");
+        };
+        assert_eq!(found.addrs, vec![sa("127.0.0.1:47430")]);
     }
 }

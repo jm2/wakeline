@@ -39,6 +39,8 @@ use bevy::pbr::{DistanceFog, FogFalloff, PbrPlugin};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport};
+#[cfg(target_os = "android")]
+use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::pipelined_rendering::{PipelinedRenderingPlugin, RenderExtractApp};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::RenderAdapterInfo;
@@ -306,7 +308,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Launch, String> {
 /// Run the game until it quits.
 pub fn run(cli: Launch) {
     #[cfg(target_os = "android")]
-    let _exit = android::ExitGuard;
+    let mut exit_guard = {
+        android::install_crash_reporting();
+        android::ExitGuard::new()
+    };
     if cli.touch {
         TOUCH_UI.store(true, Ordering::Relaxed);
     }
@@ -448,9 +453,36 @@ pub fn run(cli: Launch) {
             .add_systems(Update, take_screenshot.after(hud::update));
     }
     #[cfg(target_os = "android")]
-    app.init_resource::<SystemBarRecheck>()
+    app.insert_resource(RenderErrorHandler(android_render_error))
+        .init_resource::<SystemBarRecheck>()
         .add_systems(Update, (sync_system_bars, exit_if_finishing));
-    app.run();
+    let exit = app.run();
+    #[cfg(target_os = "android")]
+    exit_guard.record_exit(exit);
+    #[cfg(not(target_os = "android"))]
+    let _ = exit;
+}
+
+#[cfg(target_os = "android")]
+fn android_render_error(
+    error: &RenderError,
+    main_world: &mut World,
+    _: &mut World,
+) -> RenderErrorPolicy {
+    let detail = if error.description.is_empty() {
+        error
+            .source
+            .as_ref()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_default()
+    } else {
+        error.description.clone()
+    };
+    let msg = format!("RenderError ({:?}): {detail}", error.ty);
+    android::record_fatal(&msg);
+    bevy::log::error!("Quitting due to {msg}");
+    main_world.write_message(AppExit::error());
+    RenderErrorPolicy::StopRendering
 }
 
 /// The interface is laid out for at least this much room (logical px),
