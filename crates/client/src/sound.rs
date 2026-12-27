@@ -396,17 +396,19 @@ pub fn setup(mut commands: Commands, sources: Option<ResMut<Assets<AudioSource>>
 }
 
 /// Plays what's queued, keeping each sound to its rate.
+#[allow(clippy::too_many_arguments)]
 pub fn play(
     mut commands: Commands,
     sounds: Option<Res<Sounds>>,
     settings: Res<Settings>,
+    suspended: Res<crate::Suspended>,
     mut queue: ResMut<SoundQueue>,
     time: Res<Time>,
     mut last: Local<HashMap<Sfx, f64>>,
 ) {
     let wanted = std::mem::take(&mut queue.0);
     let Some(sounds) = sounds else { return };
-    if settings.volume == 0 {
+    if settings.volume == 0 || suspended.0 {
         return;
     }
     let now = time.elapsed_secs_f64();
@@ -422,23 +424,61 @@ pub fn play(
     }
 }
 
-/// The volume setting, on a curve that sounds even across its steps.
-pub fn volume(settings: Res<Settings>, global: Option<ResMut<GlobalVolume>>) {
+fn sync_sink_mute<S: AudioSinkPlayback>(sink: &mut S, suspended: bool, suspended_changed: bool) {
+    if suspended {
+        if !sink.is_muted() {
+            sink.mute();
+        }
+    } else if suspended_changed && sink.is_muted() {
+        sink.unmute();
+    }
+}
+
+/// The volume setting, on a curve that sounds even across its steps. While
+/// suspended in the background, active sinks are muted (including any created
+/// while suspended, and the persistent engine loop even on a joined client)
+/// and `GlobalVolume` is zeroed so new playback starts silent; both restore
+/// on resume.
+pub fn volume(
+    settings: Res<Settings>,
+    suspended: Res<crate::Suspended>,
+    global: Option<ResMut<GlobalVolume>>,
+    mut sinks: Query<&mut AudioSink>,
+) {
+    let suspended_changed = suspended.is_changed();
+    if suspended.0 || suspended_changed {
+        for mut sink in &mut sinks {
+            sync_sink_mute(&mut *sink, suspended.0, suspended_changed);
+        }
+    }
     let Some(mut global) = global else { return };
-    if settings.is_changed() {
-        let v = f32::from(settings.volume) / 10.0;
-        global.volume = Volume::Linear(v * v);
+    if settings.is_changed() || suspended_changed {
+        let v = if suspended.0 {
+            0.0
+        } else {
+            let s = f32::from(settings.volume) / 10.0;
+            s * s
+        };
+        global.volume = Volume::Linear(v);
     }
 }
 
 /// The engine follows your speed, and grinding a wall makes it louder.
-pub fn engine_hum(s: Res<Session>, mut sinks: Query<&mut AudioSink, With<EngineHum>>) {
-    let mine = s.you().and_then(|p| {
-        let w = s.world()?;
-        let c = w.cycles.get(usize::from(p))?;
-        let on = c.alive && matches!(w.phase, Phase::Race | Phase::Countdown { .. });
-        on.then(|| (c.speed as f32 / w.tuned().speed.max(1) as f32, c.grind > 0))
-    });
+/// Silent while paused, reconnecting, or suspended in the background.
+pub fn engine_hum(
+    s: Res<Session>,
+    suspended: Res<crate::Suspended>,
+    mut sinks: Query<&mut AudioSink, With<EngineHum>>,
+) {
+    let mine = (!s.held() && !suspended.0)
+        .then(|| s.you())
+        .flatten()
+        .and_then(|p| {
+            let w = s.world()?;
+            let c = w.cycles.get(usize::from(p))?;
+            let on = c.alive && matches!(w.phase, Phase::Race | Phase::Countdown { .. });
+            on.then(|| (c.speed as f32 / w.tuned().speed.max(1) as f32, c.grind > 0))
+        });
     for mut sink in &mut sinks {
         let (vol, speed) = match mine {
             Some((k, grind)) => (
@@ -544,5 +584,130 @@ mod tests {
         assert_eq!(&w[0..4], b"RIFF");
         assert_eq!(&w[8..12], b"WAVE");
         assert_eq!(w.len(), 44 + 6);
+    }
+
+    struct FakeSink {
+        actual: f32,
+        managed: Option<Volume>,
+    }
+
+    impl FakeSink {
+        fn new(volume: f32) -> Self {
+            Self {
+                actual: volume,
+                managed: None,
+            }
+        }
+    }
+
+    impl AudioSinkPlayback for FakeSink {
+        fn volume(&self) -> Volume {
+            self.managed.unwrap_or(Volume::Linear(self.actual))
+        }
+        fn set_volume(&mut self, volume: Volume) {
+            if self.is_muted() {
+                self.managed = Some(volume);
+            } else {
+                self.actual = volume.to_linear();
+            }
+        }
+        fn speed(&self) -> f32 {
+            1.0
+        }
+        fn set_speed(&self, _: f32) {}
+        fn play(&self) {}
+        fn position(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+        fn try_seek(&self, _: std::time::Duration) -> Result<(), bevy::audio::SeekError> {
+            Ok(())
+        }
+        fn pause(&self) {}
+        fn is_paused(&self) -> bool {
+            false
+        }
+        fn stop(&self) {}
+        fn empty(&self) -> bool {
+            false
+        }
+        fn is_muted(&self) -> bool {
+            self.managed.is_some()
+        }
+        fn mute(&mut self) {
+            self.managed = Some(self.volume());
+            self.actual = 0.0;
+        }
+        fn unmute(&mut self) {
+            if let Some(v) = self.managed.take() {
+                self.actual = v.to_linear();
+            }
+        }
+    }
+
+    #[test]
+    fn suspend_mutes_active_sinks_even_across_set_volume_and_restores_on_resume() {
+        let mut engine = FakeSink::new(0.3);
+        sync_sink_mute(&mut engine, true, true);
+        assert!(engine.is_muted());
+        assert_eq!(engine.actual, 0.0);
+
+        // `engine_hum` updating volume while suspended must not unmute the sink.
+        engine.set_volume(Volume::Linear(0.48));
+        assert!(engine.is_muted());
+        assert_eq!(engine.actual, 0.0);
+
+        // A sink created while already suspended (unchanged flag) is muted too.
+        let mut late = FakeSink::new(0.7);
+        sync_sink_mute(&mut late, true, false);
+        assert!(late.is_muted());
+        assert_eq!(late.actual, 0.0);
+
+        // Resume restores the latest intended volume on every sink.
+        sync_sink_mute(&mut engine, false, true);
+        sync_sink_mute(&mut late, false, true);
+        assert!(!engine.is_muted());
+        assert_eq!(engine.actual, 0.48);
+        assert!(!late.is_muted());
+        assert_eq!(late.actual, 0.7);
+    }
+
+    #[test]
+    fn play_skips_spawning_effects_while_suspended() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Settings::default())
+            .insert_resource(crate::Suspended(true))
+            .insert_resource(Assets::<AudioSource>::default())
+            .init_resource::<SoundQueue>()
+            .add_systems(Startup, setup)
+            .add_systems(Update, play);
+        // `setup` spawns the persistent EngineHum player; `play` must not add
+        // a one-shot effect while suspended.
+        app.world_mut()
+            .resource_mut::<SoundQueue>()
+            .0
+            .push(Sfx::MatchWin);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&AudioPlayer<AudioSource>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+
+        app.world_mut().resource_mut::<crate::Suspended>().0 = false;
+        app.world_mut()
+            .resource_mut::<SoundQueue>()
+            .0
+            .push(Sfx::MatchWin);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&AudioPlayer<AudioSource>>()
+                .iter(app.world())
+                .count(),
+            2
+        );
     }
 }

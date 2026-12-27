@@ -140,7 +140,7 @@ impl Default for Settings {
             bloom: true,
             shadows: true,
             msaa: true,
-            pacing: Pacing::Smooth,
+            pacing: Pacing::Vsync,
             fullscreen: false,
             pipelined: false,
             bots: 3,

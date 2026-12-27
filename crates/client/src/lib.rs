@@ -42,10 +42,10 @@ use bevy::render::batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreproc
 use bevy::render::pipelined_rendering::{PipelinedRenderingPlugin, RenderExtractApp};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::RenderAdapterInfo;
-use bevy::render::settings::Backends;
+use bevy::render::settings::{Backends, InstanceFlags, WgpuSettings};
 use bevy::render::view::NoIndirectDrawing;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
-use bevy::render::{RenderApp, RenderStartup, init_gpu_resource};
+use bevy::render::{RenderApp, RenderPlugin, RenderStartup, init_gpu_resource};
 use bevy::window::{AppLifecycle, WindowResolution};
 use bevy::window::{ExitCondition, MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 #[cfg(target_os = "android")]
@@ -334,6 +334,10 @@ pub fn run(cli: Launch) {
     };
     let mut plugins = DefaultPlugins
         .set(window)
+        .set(RenderPlugin {
+            render_creation: wgpu_settings().into(),
+            ..default()
+        })
         .add_before::<PbrPlugin>(GpuWorkarounds);
     if !cli.settings.pipelined {
         // Simulate, draw and present in the same frame: one frame less
@@ -373,6 +377,7 @@ pub fn run(cli: Launch) {
         .init_resource::<camera::Rig>()
         .init_resource::<scene::SceneState>()
         .init_resource::<sound::SoundQueue>()
+        .init_resource::<Suspended>()
         .init_resource::<touch::Held>()
         // Sharp shadow edges; phones keep Bevy's default size.
         .insert_resource(bevy::light::DirectionalLightShadowMap {
@@ -573,15 +578,33 @@ fn multicast_lock(menu: Res<Menu>, s: Res<Session>, mut lock: Local<Multicast>) 
     }
 }
 
+/// Whether the app is currently suspended in the background (Android).
+#[derive(Resource, Default)]
+pub(crate) struct Suspended(pub bool);
+
 /// A phone stops a game in the background, so a game this app hosts
-/// pauses while it's there, for everyone in it. Bevy gives the app one
-/// more frame after `WillSuspend`, enough to tell the server's thread.
-/// Desktops don't send these.
-fn pause_in_background(mut life: MessageReader<AppLifecycle>, s: Res<Session>) {
+/// pauses while it's there, for everyone in it, and audio mutes until it
+/// returns. Bevy gives the app one more frame after `WillSuspend`, enough to
+/// tell the server's thread. Desktops don't send these.
+fn pause_in_background(
+    mut life: MessageReader<AppLifecycle>,
+    s: Res<Session>,
+    mut suspended: ResMut<Suspended>,
+) {
     for e in life.read() {
         match e {
-            AppLifecycle::WillSuspend | AppLifecycle::Suspended => s.set_paused(true),
-            AppLifecycle::WillResume | AppLifecycle::Running => s.set_paused(false),
+            AppLifecycle::WillSuspend | AppLifecycle::Suspended => {
+                s.set_paused(true);
+                if !suspended.0 {
+                    suspended.0 = true;
+                }
+            }
+            AppLifecycle::WillResume | AppLifecycle::Running => {
+                s.set_paused(false);
+                if suspended.0 {
+                    suspended.0 = false;
+                }
+            }
             AppLifecycle::Idle => {}
         }
     }
@@ -751,12 +774,39 @@ fn apply_settings(
     }
 }
 
-const ARM_VENDOR_ID: u32 = 0x13B5;
 const INTEL_VENDOR_ID: u32 = 0x8086;
-const POWERVR_VENDOR_ID: u32 = 0x1010;
 const QUALCOMM_VENDOR_ID: u32 = 0x5143;
 /// ACPI vendor ID `"QCOM"` reported by Qualcomm GPUs on Windows DX12.
 const QUALCOMM_ACPI_VENDOR_ID: u32 = 0x4D4F_4351;
+
+/// Removes `VALIDATION_INDIRECT_CALL` in release builds outside Windows.
+///
+/// Bevy 0.20's `WgpuSettings::default()` checks
+/// `Backends::all().contains(Backends::DX12)`, which stays true on Linux,
+/// macOS, and Android even though DX12 isn't compiled there, keeping wgpu's
+/// indirect-call validation compute pass enabled in release builds
+/// (bevyengine/bevy#26405).
+fn strip_unused_indirect_validation(
+    mut flags: InstanceFlags,
+    release: bool,
+    windows: bool,
+) -> InstanceFlags {
+    if release && !windows {
+        flags.remove(InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    flags
+}
+
+fn wgpu_settings() -> WgpuSettings {
+    let mut settings = WgpuSettings::default();
+    settings.instance_flags = strip_unused_indirect_validation(
+        settings.instance_flags,
+        !cfg!(debug_assertions),
+        cfg!(target_os = "windows"),
+    )
+    .with_env();
+    settings
+}
 
 fn is_mesa(driver: &str, driver_info: &str) -> bool {
     driver.contains("Mesa") || driver_info.contains("Mesa")
@@ -766,8 +816,8 @@ fn is_mesa(driver: &str, driver_info: &str) -> bool {
 /// (Android or Windows ARM64, Vulkan or DX12) rather than Mesa's Turnip.
 ///
 /// On Qualcomm's proprietary driver under Bevy 0.20 / wgpu 30.0.2:
-/// - `VALIDATION_INDIRECT_CALL` (kept on in release builds because Bevy's
-///   default `Backends::all()` includes DX12) makes `draw_indexed_indirect` /
+/// - `VALIDATION_INDIRECT_CALL` (kept on in Windows release builds because
+///   `Backends::all()` includes DX12) makes `draw_indexed_indirect` /
 ///   `multi_draw_indexed_indirect` draw nothing, hiding sorted alpha-blended
 ///   meshes such as the lattice and translucent light walls
 ///   (bevyengine/bevy#26405, gfx-rs/wgpu#11388).
@@ -778,9 +828,6 @@ fn is_mesa(driver: &str, driver_info: &str) -> bool {
 /// - GPU mesh preprocessing + GPU-generated indirect draws trigger GPU hangs /
 ///   freezes in `vkQueueSubmit` / `vkQueuePresentKHR` (bevyengine/bevy#26691),
 ///   which disappear with CPU preprocessing and direct draws.
-/// - On Windows ARM64, Bevy also enables GPU light clustering (disabled on
-///   Android), which issues two `draw_indexed_indirect` passes and a per-frame
-///   staging-buffer readback even with no point or spot lights.
 fn is_qualcomm_proprietary(vendor: u32, name: &str, driver: &str, driver_info: &str) -> bool {
     let qualcomm =
         matches!(vendor, QUALCOMM_VENDOR_ID | QUALCOMM_ACPI_VENDOR_ID) || name.contains("Adreno");
@@ -789,26 +836,21 @@ fn is_qualcomm_proprietary(vendor: u32, name: &str, driver: &str, driver_info: &
 
 /// Whether this GPU/driver needs Bevy's GPU mesh preprocessing disabled:
 ///
-/// - Intel GPUs on Mesa's ANV driver (seen on an Alder Lake-U Iris Xe, Mesa
-///   26.2.6) flicker meshes and overlapping wakes with GPU preprocessing on
-///   (bevyengine/bevy#22202, bevyengine/bevy#21739), and render cleanly when
-///   mesh instances are built on the CPU instead.
-/// - Arm Mali/Immortalis GPUs on Android: Bevy 0.20 enables GPU culling on
-///   Mali drivers >= r48 and unconditionally compiles `occlusion_culling.wesl`
-///   (`textureLoad` on a function-parameter texture) and `downsample_depth.wesl`
-///   at startup. `wgpu-hal` 30.0.2 misdetects `robust_image_access` as false
-///   when `VK_EXT_robustness2` reports `robust_image_access2 = 0`
-///   (gfx-rs/wgpu#10290), so Naga emits `OpImageQueryLevels` on that parameter
-///   and segfaults the Mali-G715 r54 SPIR-V compiler on startup.
-/// - Imagination PowerVR GPUs on Android: Bevy 0.20's Pixel 10 carve-out
-///   matches only the exact `"PowerVR D-Series DXT-48-1536 MC1"` adapter name
-///   and misses newer parts such as Pixel 11's `"PowerVR C-Series CXTP-48-1536
-///   MC1"` (bevyengine/bevy#25788), letting GPU culling compile
-///   `mesh_preprocess.wesl` and abort inside `libufwriter.so` before frame 1.
-/// - Qualcomm Adreno GPUs on Qualcomm's proprietary driver (Windows ARM64
-///   Snapdragon X1-45/X1-85 and Android Adreno 7xx/8xx): avoids dropped
-///   indirect draws, stale indirect counts, and GPU hangs
-///   (bevyengine/bevy#24777, #26405, #26691, #26928).
+/// - Android (all GPUs): mobile Vulkan drivers hit severe startup/runtime bugs
+///   in Bevy 0.20 / wgpu 30's GPU culling & preprocessing compute pipelines —
+///   Mali-G715 r54 segfaults in the SPIR-V compiler on `OpImageQueryLevels`
+///   (`gfx-rs/wgpu#10290`), PowerVR C-Series (Pixel 11) misses Bevy's literal
+///   Pixel 10 adapter-name match and aborts in `libufwriter.so`
+///   (`bevyengine/bevy#25788`), Qualcomm Adreno drops/hangs indirect draws
+///   (`bevyengine/bevy#26405`, `#26691`, `#26928`), and smaller mobile drivers
+///   (Samsung Xclipse, Maleoon, emulators) are even less tested.
+/// - Desktop Intel GPUs on Mesa's ANV driver (seen on an Alder Lake-U Iris Xe,
+///   Mesa 26.2.6) flicker meshes and overlapping wakes with GPU preprocessing
+///   on (`bevyengine/bevy#22202`, `bevyengine/bevy#21739`).
+/// - Qualcomm Adreno GPUs on Qualcomm's proprietary driver off Android
+///   (Windows ARM64 Snapdragon X1-45/X1-85): avoids dropped indirect draws,
+///   stale indirect counts, and GPU hangs (`bevyengine/bevy#24777`, `#26405`,
+///   `#26691`, `#26928`).
 ///
 /// Our scenes have at most a few hundred meshes, so CPU mesh preprocessing has
 /// negligible cost while keeping these drivers off those compute/indirect paths.
@@ -820,10 +862,19 @@ fn disables_gpu_preprocessing(
     driver_info: &str,
 ) -> bool {
     let intel_mesa = vendor == INTEL_VENDOR_ID && is_mesa(driver, driver_info);
-    let android_mali = android && (vendor == ARM_VENDOR_ID || name.contains("Mali"));
-    let android_powervr = android && (vendor == POWERVR_VENDOR_ID || name.contains("PowerVR"));
     let qualcomm = is_qualcomm_proprietary(vendor, name, driver, driver_info);
-    intel_mesa || android_mali || android_powervr || qualcomm
+    android || intel_mesa || qualcomm
+}
+
+/// Whether the camera should draw meshes directly (`NoIndirectDrawing`).
+fn disables_indirect_drawing(
+    android: bool,
+    vendor: u32,
+    name: &str,
+    driver: &str,
+    driver_info: &str,
+) -> bool {
+    android || is_qualcomm_proprietary(vendor, name, driver, driver_info)
 }
 
 /// Whether this GPU/backend hits Qualcomm's Windows Vulkan DXGI swapchain bug.
@@ -983,15 +1034,27 @@ fn spawn_camera(
     if !settings.bloom {
         cam.remove::<Bloom>();
     }
-    if is_qualcomm_proprietary(gpu.vendor, &gpu.name, &gpu.driver, &gpu.driver_info) {
+    // Wakeline only uses directional + ambient lighting (zero point/spot/rect
+    // lights, probes, or decals). Disabling GPU light clustering unconditionally
+    // avoids 5 unused GPU passes + per-frame `map_buffer_on_submit` readbacks,
+    // sidestepping wgpu 30.0.2's dropped `map_async` callback bug on surface
+    // reconfigure (gfx-rs/wgpu#11111) and Bevy 0.20's crash in
+    // `prepare_clusters_for_gpu_clustering` on DeviceLost (bevyengine/bevy#25609).
+    if let Some(mut cluster_settings) = cluster_settings {
+        cluster_settings.gpu_clustering = None;
+    }
+    if disables_indirect_drawing(
+        cfg!(target_os = "android"),
+        gpu.vendor,
+        &gpu.name,
+        &gpu.driver,
+        &gpu.driver_info,
+    ) {
         info!(
-            "{} ({:?}): disabling indirect drawing and GPU light clustering",
+            "{} ({:?}): disabling indirect drawing",
             gpu.name, gpu.backend
         );
         cam.insert(NoIndirectDrawing);
-        if let Some(mut cluster_settings) = cluster_settings {
-            cluster_settings.gpu_clustering = None;
-        }
     }
     let id = cam.id();
     commands.insert_resource(hud::UiCamera(id));
@@ -1178,6 +1241,24 @@ mod tests {
     }
 
     #[test]
+    fn non_windows_release_strips_indirect_call_validation() {
+        let with = InstanceFlags::VALIDATION_INDIRECT_CALL | InstanceFlags::DEBUG;
+        let stripped = strip_unused_indirect_validation(with, true, false);
+        assert!(!stripped.contains(InstanceFlags::VALIDATION_INDIRECT_CALL));
+        assert!(stripped.contains(InstanceFlags::DEBUG));
+
+        // Windows release (DX12 may be picked) and debug builds keep the flag.
+        assert!(
+            strip_unused_indirect_validation(with, true, true)
+                .contains(InstanceFlags::VALIDATION_INDIRECT_CALL)
+        );
+        assert!(
+            strip_unused_indirect_validation(with, false, false)
+                .contains(InstanceFlags::VALIDATION_INDIRECT_CALL)
+        );
+    }
+
+    #[test]
     fn affected_gpus_disable_gpu_preprocessing() {
         // Desktop Intel Mesa (ANV)
         assert!(disables_gpu_preprocessing(
@@ -1202,32 +1283,36 @@ mod tests {
             "101.6078",
         ));
 
-        // Android Arm Mali / Immortalis and Imagination PowerVR (Pixel 6-11)
+        // All Android GPUs (Mali, PowerVR, Adreno, Samsung Xclipse, emulators)
+        // use CPU mesh preprocessing and direct drawing.
         for (vendor, name, driver, info) in [
-            (ARM_VENDOR_ID, "Mali-G715", "ARM", "v1.r54p2-00eac0"),
-            (ARM_VENDOR_ID, "Mali-G78", "ARM", "v1.r49p0"),
-            (ARM_VENDOR_ID, "Immortalis-G720 MC12", "ARM", "v1.r52p0"),
+            (0x13B5, "Mali-G715", "ARM", "v1.r54p2-00eac0"),
+            (0x13B5, "Immortalis-G720 MC12", "ARM", "v1.r52p0"),
             (
-                POWERVR_VENDOR_ID,
-                "PowerVR D-Series DXT-48-1536 MC1",
-                "PowerVR D-Series Vulkan Driver",
-                "24.3@6660496",
-            ),
-            (
-                POWERVR_VENDOR_ID,
+                0x1010,
                 "PowerVR C-Series CXTP-48-1536 MC1",
                 "PowerVR C-Series Vulkan Driver",
                 "25.3@6908880",
             ),
+            (0x144D, "Xclipse 940", "Samsung", "24.0"),
+            (0x10005, "llvmpipe", "llvmpipe", "Mesa 26.2.6 (LLVM 20.1.2)"),
         ] {
             assert!(
                 disables_gpu_preprocessing(true, vendor, name, driver, info),
                 "android {vendor:#x} {name}"
             );
-            // Off Android (e.g. desktop Linux PanVK), keep GPU preprocessing.
+            assert!(
+                disables_indirect_drawing(true, vendor, name, driver, info),
+                "android direct draw {vendor:#x} {name}"
+            );
+            // Off Android (e.g. desktop Linux PanVK / Lavapipe), keep GPU preprocessing.
             assert!(
                 !disables_gpu_preprocessing(false, vendor, name, driver, info),
                 "non-android {vendor:#x} {name}"
+            );
+            assert!(
+                !disables_indirect_drawing(false, vendor, name, driver, info),
+                "non-android indirect {vendor:#x} {name}"
             );
         }
 
@@ -1259,29 +1344,30 @@ mod tests {
                 disables_gpu_preprocessing(android, vendor, name, driver, info),
                 "qualcomm android={android} {vendor:#x} {name}"
             );
+            assert!(
+                disables_indirect_drawing(android, vendor, name, driver, info),
+                "qualcomm direct draw android={android} {vendor:#x} {name}"
+            );
         }
 
-        // Other GPUs (Mesa Turnip, desktop AMD, software Lavapipe) stay enabled.
-        for (android, vendor, name, driver, info) in [
+        // Other desktop GPUs (Mesa Turnip, AMD, NVIDIA) stay enabled.
+        for (vendor, name, driver, info) in [
             (
-                false,
                 QUALCOMM_VENDOR_ID,
                 "Adreno (TM) 740",
                 "turnip",
                 "Mesa 26.2.6",
             ),
-            (false, 0x1002, "AMD Radeon RX 6400", "radv", "Mesa 26.2.6"),
-            (
-                true,
-                0x10005,
-                "llvmpipe",
-                "llvmpipe",
-                "Mesa 26.2.6 (LLVM 20.1.2)",
-            ),
+            (0x1002, "AMD Radeon RX 6400", "radv", "Mesa 26.2.6"),
+            (0x10DE, "NVIDIA GeForce RTX 4070", "NVIDIA", "560.94"),
         ] {
             assert!(
-                !disables_gpu_preprocessing(android, vendor, name, driver, info),
-                "android={android} {vendor:#x} {name} {driver} ({info})"
+                !disables_gpu_preprocessing(false, vendor, name, driver, info),
+                "desktop {vendor:#x} {name} {driver} ({info})"
+            );
+            assert!(
+                !disables_indirect_drawing(false, vendor, name, driver, info),
+                "desktop indirect {vendor:#x} {name} {driver} ({info})"
             );
         }
     }
@@ -1332,16 +1418,19 @@ mod tests {
         assert_eq!(l.shot.map(|s| s.density), Some(Some(2.625)));
     }
 
-    /// A solo race runs on this app's own server, so it pauses when the app
-    /// goes to the background: the world stands still, and the player's
-    /// turns are held back. Back in the foreground, it carries on from
-    /// where it stopped.
+    /// A solo race runs on this app's own server, so it pauses and mutes audio
+    /// when the app goes to the background: the world stands still, and the
+    /// player's turns are held back. Back in the foreground, it carries on
+    /// from where it stopped.
     #[test]
     fn a_hosted_game_pauses_in_the_background() {
         use std::time::{Duration, Instant};
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_message::<AppLifecycle>()
+            .insert_resource(Settings::default())
+            .init_resource::<Suspended>()
+            .insert_resource(bevy::audio::GlobalVolume::default())
             .insert_resource(Session::start(Options {
                 mode: Mode::Solo { bots: 1 },
                 autoplay: true,
@@ -1349,7 +1438,13 @@ mod tests {
             }))
             .add_systems(
                 Update,
-                (session::receive, session::advance, pause_in_background).chain(),
+                (
+                    session::receive,
+                    session::advance,
+                    pause_in_background,
+                    sound::volume,
+                )
+                    .chain(),
             );
         let until = |app: &mut App, what: &str, cond: &dyn Fn(&Session) -> bool| {
             let end = Instant::now() + Duration::from_secs(10);
@@ -1361,9 +1456,23 @@ mod tests {
         };
         let tick = |s: &Session| s.world().map_or(0, |w| w.tick);
         until(&mut app, "the race", &|s| tick(s) > 200);
+        assert!(
+            app.world()
+                .resource::<bevy::audio::GlobalVolume>()
+                .volume
+                .to_linear()
+                > 0.0
+        );
 
         app.world_mut().write_message(AppLifecycle::WillSuspend);
         until(&mut app, "the pause", &|s| s.paused());
+        assert_eq!(
+            app.world()
+                .resource::<bevy::audio::GlobalVolume>()
+                .volume
+                .to_linear(),
+            0.0
+        );
         let at = tick(app.world().resource::<Session>());
         for _ in 0..100 {
             app.update();
@@ -1379,6 +1488,13 @@ mod tests {
         until(&mut app, "the resume", &|s| {
             !s.paused() && tick(s) > at + 100
         });
+        assert!(
+            app.world()
+                .resource::<bevy::audio::GlobalVolume>()
+                .volume
+                .to_linear()
+                > 0.0
+        );
         // Picked up where it stopped, not where it would have got to.
         let after = tick(app.world().resource::<Session>());
         assert!(after < at + 400, "caught up the pause: {at} to {after}");
