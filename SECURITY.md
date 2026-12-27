@@ -57,10 +57,10 @@ gh attestation verify wakeline-linux-x86_64.AppImage --repo jm2/wakeline
 ```
 
 Android installs an update only if it carries the same signature as the installed copy.
-Once the project has its own signing key, each release's notes give that certificate's
-SHA-256 fingerprint, to compare with `apksigner verify --print-certs`. Until then, as for
-0.1.0, the package is signed with a one-off key and the notes say so; a release signed
-with the project's key won't install over it, so uninstall that one first.
+From 0.1.3 onward, the Android package is signed with the project's own signing key, and
+each release's notes give that certificate's SHA-256 fingerprint to compare with
+`apksigner verify --print-certs`. Releases 0.1.0 through 0.1.2 shipped with one-off keys
+before the project's key existed; uninstall any of them before installing 0.1.3 or later.
 
 The macOS app is signed ad hoc, not by an Apple developer ID, so macOS asks before it
 opens the first time. The Windows packages are not code-signed.
