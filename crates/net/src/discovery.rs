@@ -45,6 +45,10 @@ const MAX_REPLIES_PER_SEC: u32 = 32;
 /// Cap UDP packets drained per `poll()` call so a flood can't stall a UI frame.
 const MAX_DRAIN_PER_POLL: usize = 128;
 
+/// Maximum addresses retained per discovered game so a spoofed peer cannot
+/// grow a single entry's address list without bound.
+const MAX_ADDRS_PER_GAME: usize = 8;
+
 /// What a host tells the LAN about its game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameInfo {
@@ -427,7 +431,8 @@ struct UdpResponder {
 impl UdpResponder {
     fn start(info: &GameInfo, game_port: u16, bind: SocketAddr) -> Result<UdpResponder, String> {
         let sock = UdpSocket::bind(bind).map_err(|e| format!("UDP discovery on {bind}: {e}"))?;
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+        sock.set_read_timeout(Some(Duration::from_millis(150)))
+            .map_err(|e| format!("UDP discovery on {bind}: {e}"))?;
         #[cfg(test)]
         let bound = sock.local_addr().map_err(|e| e.to_string())?;
         let free = Arc::new(AtomicU16::new(info.free));
@@ -580,18 +585,11 @@ pub struct Found {
     pub addrs: Vec<SocketAddr>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DedupKey {
-    Fp(Fingerprint),
-    Fallback(u16, String),
-}
-
-fn dedup_key(f: &Found) -> DedupKey {
-    if let Some(fp) = f.info.fingerprint {
-        DedupKey::Fp(fp)
-    } else {
-        let port = f.addrs.first().map_or(0, SocketAddr::port);
-        DedupKey::Fallback(port, f.info.name.clone())
+fn same_host(a: &Found, b: &Found) -> bool {
+    match (a.info.fingerprint, b.info.fingerprint) {
+        (Some(fa), Some(fb)) => fa == fb,
+        (None, None) => a.addrs.iter().any(|addr| b.addrs.contains(addr)),
+        _ => false,
     }
 }
 
@@ -599,35 +597,34 @@ fn dedup_key(f: &Found) -> DedupKey {
 /// ordered list. When both backends see the same host, the UDP reply's source
 /// address (proven routable) goes first and UDP's live `free` count wins.
 fn merge_found(mdns: &[Found], udp: &[Found]) -> Vec<Found> {
-    let mut by_key: HashMap<DedupKey, Found> = HashMap::new();
-    for g in udp {
-        let key = dedup_key(g);
-        by_key
-            .entry(key)
-            .and_modify(|existing| {
-                existing.info = g.info.clone();
-                for &a in &g.addrs {
-                    if !existing.addrs.contains(&a) {
-                        existing.addrs.push(a);
-                    }
+    let mut list: Vec<Found> = Vec::new();
+    for g in udp.iter().filter(|g| !g.addrs.is_empty()) {
+        if let Some(existing) = list.iter_mut().find(|e| same_host(e, g)) {
+            existing.info = g.info.clone();
+            for &a in &g.addrs {
+                if !existing.addrs.contains(&a) && existing.addrs.len() < MAX_ADDRS_PER_GAME {
+                    existing.addrs.push(a);
                 }
-            })
-            .or_insert_with(|| g.clone());
+            }
+        } else if list.len() < LISTED_MOST {
+            let mut copy = g.clone();
+            copy.addrs.truncate(MAX_ADDRS_PER_GAME);
+            list.push(copy);
+        }
     }
-    for g in mdns {
-        let key = dedup_key(g);
-        by_key
-            .entry(key)
-            .and_modify(|existing| {
-                for &a in &g.addrs {
-                    if !existing.addrs.contains(&a) {
-                        existing.addrs.push(a);
-                    }
+    for g in mdns.iter().filter(|g| !g.addrs.is_empty()) {
+        if let Some(existing) = list.iter_mut().find(|e| same_host(e, g)) {
+            for &a in &g.addrs {
+                if !existing.addrs.contains(&a) && existing.addrs.len() < MAX_ADDRS_PER_GAME {
+                    existing.addrs.push(a);
                 }
-            })
-            .or_insert_with(|| g.clone());
+            }
+        } else if list.len() < LISTED_MOST {
+            let mut copy = g.clone();
+            copy.addrs.truncate(MAX_ADDRS_PER_GAME);
+            list.push(copy);
+        }
     }
-    let mut list: Vec<Found> = by_key.into_values().collect();
     list.sort_by(|a, b| {
         a.info
             .name
@@ -716,19 +713,67 @@ impl Drop for MdnsBrowser {
     }
 }
 
+struct UdpEntry {
+    info: GameInfo,
+    addrs: Vec<(SocketAddr, Instant)>,
+}
+
+impl UdpEntry {
+    fn upsert_addr(
+        &mut self,
+        addr: SocketAddr,
+        now: Instant,
+        local_subnets: &[(Ipv4Addr, Ipv4Addr)],
+    ) {
+        if let Some((_, seen)) = self.addrs.iter_mut().find(|(a, _)| *a == addr) {
+            *seen = now;
+        } else {
+            self.addrs.push((addr, now));
+        }
+        self.rank_and_cap(local_subnets);
+    }
+
+    fn rank_and_cap(&mut self, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) {
+        let times: HashMap<SocketAddr, Instant> = self.addrs.iter().copied().collect();
+        let ranked = rank_discovered_addrs(times.keys().copied(), local_subnets);
+        self.addrs = ranked
+            .into_iter()
+            .take(MAX_ADDRS_PER_GAME)
+            .filter_map(|a| times.get(&a).map(|&t| (a, t)))
+            .collect();
+    }
+
+    fn expire(&mut self, now: Instant, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) {
+        let before = self.addrs.len();
+        self.addrs
+            .retain(|&(_, seen)| now.duration_since(seen) <= UDP_EXPIRE_AFTER);
+        if self.addrs.len() != before && !self.addrs.is_empty() {
+            self.rank_and_cap(local_subnets);
+        }
+    }
+
+    fn to_found(&self) -> Found {
+        Found {
+            info: self.info.clone(),
+            addrs: self.addrs.iter().map(|&(a, _)| a).collect(),
+        }
+    }
+}
+
 struct UdpBrowser {
     sock: UdpSocket,
     targets: Vec<SocketAddr>,
     discovery_port: u16,
     custom_targets: bool,
     last_probe: Option<Instant>,
-    games: HashMap<DedupKey, (Found, Instant)>,
+    games: Vec<UdpEntry>,
 }
 
 impl UdpBrowser {
     fn new(discovery_port: u16) -> Result<UdpBrowser, String> {
         let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP browser: {e}"))?;
-        let _ = sock.set_broadcast(true);
+        sock.set_broadcast(true)
+            .map_err(|e| format!("UDP browser broadcast: {e}"))?;
         sock.set_nonblocking(true)
             .map_err(|e| format!("UDP browser nonblocking: {e}"))?;
         let mut b = UdpBrowser {
@@ -737,7 +782,7 @@ impl UdpBrowser {
             discovery_port,
             custom_targets: false,
             last_probe: None,
-            games: HashMap::new(),
+            games: Vec::new(),
         };
         b.send_probes();
         Ok(b)
@@ -753,7 +798,7 @@ impl UdpBrowser {
             discovery_port: 0,
             custom_targets: true,
             last_probe: None,
-            games: HashMap::new(),
+            games: Vec::new(),
         };
         b.send_probes();
         Ok(b)
@@ -776,7 +821,39 @@ impl UdpBrowser {
     }
 
     fn remove_fingerprint(&mut self, fp: Fingerprint) {
-        self.games.remove(&DedupKey::Fp(fp));
+        self.games.retain(|e| e.info.fingerprint != Some(fp));
+    }
+
+    fn record_reply(
+        &mut self,
+        info: GameInfo,
+        addr: SocketAddr,
+        now: Instant,
+        local_subnets: &[(Ipv4Addr, Ipv4Addr)],
+    ) {
+        let existing = match info.fingerprint {
+            Some(fp) => self
+                .games
+                .iter_mut()
+                .find(|e| e.info.fingerprint == Some(fp)),
+            None => self
+                .games
+                .iter_mut()
+                .find(|e| e.info.fingerprint.is_none() && e.addrs.iter().any(|&(a, _)| a == addr)),
+        };
+        if let Some(entry) = existing {
+            entry.info = info;
+            entry.upsert_addr(addr, now, local_subnets);
+        } else if self.games.len() < LISTED_MOST {
+            let mut entry = UdpEntry {
+                info,
+                addrs: Vec::new(),
+            };
+            entry.upsert_addr(addr, now, local_subnets);
+            if !entry.addrs.is_empty() {
+                self.games.push(entry);
+            }
+        }
     }
 
     fn poll(&mut self, local_subnets: &[(Ipv4Addr, Ipv4Addr)]) {
@@ -795,42 +872,20 @@ impl UdpBrowser {
                         continue;
                     };
                     let addr = SocketAddr::new(src.ip(), game_port);
-                    let probe_found = Found {
-                        info: info.clone(),
-                        addrs: vec![addr],
-                    };
-                    let key = dedup_key(&probe_found);
-                    if let Some((existing, seen)) = self.games.get_mut(&key) {
-                        existing.info = info;
-                        if !existing.addrs.contains(&addr) {
-                            existing.addrs.push(addr);
-                        }
-                        existing.addrs =
-                            rank_discovered_addrs(existing.addrs.iter().copied(), local_subnets);
-                        *seen = now;
-                    } else if self.games.len() < LISTED_MOST {
-                        self.games.insert(
-                            key,
-                            (
-                                Found {
-                                    info,
-                                    addrs: rank_discovered_addrs([addr], local_subnets),
-                                },
-                                now,
-                            ),
-                        );
-                    }
+                    self.record_reply(info, addr, now, local_subnets);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
         }
-        self.games
-            .retain(|_, (_, seen)| now.duration_since(*seen) <= UDP_EXPIRE_AFTER);
+        for entry in &mut self.games {
+            entry.expire(now, local_subnets);
+        }
+        self.games.retain(|e| !e.addrs.is_empty());
     }
 
     fn values(&self) -> Vec<Found> {
-        self.games.values().map(|(f, _)| f.clone()).collect()
+        self.games.iter().map(UdpEntry::to_found).collect()
     }
 }
 
@@ -1074,5 +1129,67 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
         browser.poll(&[]);
         assert!(browser.values().is_empty());
+    }
+
+    #[test]
+    fn fingerprintless_hosts_merge_only_by_shared_addr() {
+        let info = |name: &str| GameInfo {
+            name: name.into(),
+            major: proto::PROTOCOL_MAJOR,
+            ruleset: "standing".into(),
+            free: 1,
+            seats: 2,
+            fingerprint: None,
+        };
+        let host_a = Found {
+            info: info("Wakeline game"),
+            addrs: vec![sa("192.168.1.20:47430")],
+        };
+        let host_b = Found {
+            info: info("Wakeline game"),
+            addrs: vec![sa("192.168.1.30:47430")],
+        };
+        let host_a_mdns = Found {
+            info: info("Wakeline game"),
+            addrs: vec![sa("10.0.0.20:47430"), sa("192.168.1.20:47430")],
+        };
+        let merged = merge_found(&[host_a_mdns, host_b], &[host_a]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].addrs[0], sa("192.168.1.20:47430"));
+        assert_eq!(merged[1].addrs, vec![sa("192.168.1.30:47430")]);
+    }
+
+    #[test]
+    fn udp_entry_expires_stale_addrs_independently_and_caps_count() {
+        let local = vec![(
+            Ipv4Addr::new(192, 168, 1, 50),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )];
+        let t0 = Instant::now();
+        let mut entry = UdpEntry {
+            info: GameInfo {
+                name: "Host".into(),
+                major: proto::PROTOCOL_MAJOR,
+                ruleset: "standing".into(),
+                free: 1,
+                seats: 2,
+                fingerprint: Some(Fingerprint([1u8; 32])),
+            },
+            addrs: Vec::new(),
+        };
+        entry.upsert_addr(sa("192.168.1.20:47430"), t0, &local);
+        let t1 = t0 + UDP_EXPIRE_AFTER + Duration::from_secs(1);
+        entry.upsert_addr(sa("10.0.0.20:47430"), t1, &local);
+        entry.expire(t1, &local);
+        assert_eq!(entry.to_found().addrs, vec![sa("10.0.0.20:47430")]);
+
+        for i in 1..=20u8 {
+            entry.upsert_addr(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, i)), 47430),
+                t1,
+                &local,
+            );
+        }
+        assert_eq!(entry.addrs.len(), MAX_ADDRS_PER_GAME);
     }
 }

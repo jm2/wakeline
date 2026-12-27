@@ -377,10 +377,9 @@ impl Session {
     /// a dropped connection; at `now` (local µs).
     pub fn poll(&mut self, now: u64) {
         if let Some(b) = self.browser.as_mut() {
-            let found = b
-                .poll()
-                .into_iter()
-                .find(|g| g.info.major == proto::PROTOCOL_MAJOR && !g.addrs.is_empty());
+            let found = b.poll().into_iter().find(|g| {
+                g.info.major == proto::PROTOCOL_MAJOR && g.info.free > 0 && !g.addrs.is_empty()
+            });
             if let Some(g) = found {
                 // The first game found: mDNS isn't authenticated, so say
                 // which one, to check against what its host shows.

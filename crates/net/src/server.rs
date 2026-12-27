@@ -394,11 +394,13 @@ impl ServerHandle {
     }
 
     /// Where others on the LAN can join this game, best first: the
-    /// machine's LAN addresses when listening on all of them.
+    /// machine's LAN addresses matching the listener's address family when
+    /// listening on a wildcard address.
     pub fn lan_addrs(&self) -> Vec<SocketAddr> {
         match self.addr {
             Some(a) if a.ip().is_unspecified() => crate::discovery::lan_addrs()
                 .into_iter()
+                .filter(|ip| !a.is_ipv4() || ip.is_ipv4())
                 .map(|ip| SocketAddr::new(ip, a.port()))
                 .collect(),
             Some(a) => vec![a],
