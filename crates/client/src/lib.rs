@@ -20,6 +20,8 @@ mod session;
 mod settings;
 mod sound;
 mod touch;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +31,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::ecs::schedule::MainThreadExecutor;
 use bevy::input::InputSystems;
 use bevy::input::keyboard::Key;
 use bevy::light::cluster::GlobalClusterSettings;
@@ -36,9 +39,10 @@ use bevy::pbr::{DistanceFog, FogFalloff, PbrPlugin};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::batching::gpu_preprocessing::{GpuPreprocessingMode, GpuPreprocessingSupport};
-use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
+use bevy::render::pipelined_rendering::{PipelinedRenderingPlugin, RenderExtractApp};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::settings::Backends;
 use bevy::render::view::NoIndirectDrawing;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
 use bevy::render::{RenderApp, RenderStartup, init_gpu_resource};
@@ -330,7 +334,7 @@ pub fn run(cli: Launch) {
     };
     let mut plugins = DefaultPlugins
         .set(window)
-        .add_before::<PbrPlugin>(CpuMeshPreprocessingWorkaround);
+        .add_before::<PbrPlugin>(GpuWorkarounds);
     if !cli.settings.pipelined {
         // Simulate, draw and present in the same frame: one frame less
         // between a key press and the picture that shows it.
@@ -822,48 +826,99 @@ fn disables_gpu_preprocessing(
     intel_mesa || android_mali || android_powervr || qualcomm
 }
 
-/// Forces CPU mesh preprocessing on GPUs where GPU preprocessing flickers or
-/// crashes shader compilation. Must finish after `RenderPlugin` (so
-/// [`RenderAdapterInfo`] is present) and before [`PbrPlugin`] (so
-/// `MeshRenderPlugin` and `GpuMeshPreprocessPlugin` both see
-/// [`GpuPreprocessingMode::None`]); also re-applies in [`RenderStartup`] after
+/// Whether this GPU/backend hits Qualcomm's Windows Vulkan DXGI swapchain bug.
+///
+/// Qualcomm's Windows Adreno Vulkan ICD (`qcvkarm64xum.dll`, verified through
+/// driver 31.0.187.1) creates its DXGI swapchain without calling
+/// `IDXGIFactory::MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)`.
+/// `dxgi.dll` then intercepts `Alt+Enter` via a thread-local `WH_GETMESSAGE`
+/// hook and puts the swapchain into DXGI exclusive fullscreen behind winit's
+/// back; on a subsequent minimize or focus loss, `IDXGISwapChain4::Present1`
+/// exits fullscreen by calling `SetWindowLongW` on the HWND. With Bevy's
+/// pipelined rendering active (`--pipelined`), `Present1` runs on the render
+/// thread while the HWND-owning main thread waits for the render thread in
+/// `renderer_extract`, deadlocking the process.
+fn needs_dxgi_alt_enter_workaround(
+    windows: bool,
+    backend: Backends,
+    vendor: u32,
+    name: &str,
+    driver: &str,
+    driver_info: &str,
+) -> bool {
+    windows
+        && backend == Backends::VULKAN
+        && is_qualcomm_proprietary(vendor, name, driver, driver_info)
+}
+
+/// Applies runtime GPU/driver workarounds once the adapter is known.
+///
+/// Must finish after `RenderPlugin` (so [`RenderAdapterInfo`] is present),
+/// before [`PbrPlugin`] (so `MeshRenderPlugin` and `GpuMeshPreprocessPlugin`
+/// see [`GpuPreprocessingMode::None`]), and before
+/// `PipelinedRenderingPlugin::cleanup` (so removing [`RenderExtractApp`]
+/// keeps rendering on the main thread when needed). Also re-applies
+/// [`GpuPreprocessingMode::None`] in [`RenderStartup`] after
 /// `BatchingPlugin`'s [`init_gpu_resource`] so startup and render-device
 /// recovery don't restore GPU culling.
-struct CpuMeshPreprocessingWorkaround;
+struct GpuWorkarounds;
 
-impl Plugin for CpuMeshPreprocessingWorkaround {
+impl Plugin for GpuWorkarounds {
     fn build(&self, _app: &mut App) {}
 
     fn finish(&self, app: &mut App) {
-        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-            return;
-        };
-        let Some(gpu) = render_app.world().get_resource::<RenderAdapterInfo>() else {
-            return;
-        };
-        if !disables_gpu_preprocessing(
-            cfg!(target_os = "android"),
-            gpu.vendor,
-            &gpu.name,
-            &gpu.driver,
-            &gpu.driver_info,
-        ) {
-            return;
-        }
-        info!(
-            "{} ({}): disabling GPU mesh preprocessing",
-            gpu.name, gpu.driver_info
-        );
-        render_app.insert_resource(GpuPreprocessingSupport {
-            max_supported_mode: GpuPreprocessingMode::None,
-        });
-        render_app.add_systems(
-            RenderStartup,
-            (|mut support: ResMut<GpuPreprocessingSupport>| {
-                support.max_supported_mode = GpuPreprocessingMode::None;
+        let Some((disable_gpu_preprocess, dxgi_alt_enter, gpu_name, gpu_driver_info)) = app
+            .get_sub_app(RenderApp)
+            .and_then(|render_app| render_app.world().get_resource::<RenderAdapterInfo>())
+            .map(|gpu| {
+                (
+                    disables_gpu_preprocessing(
+                        cfg!(target_os = "android"),
+                        gpu.vendor,
+                        &gpu.name,
+                        &gpu.driver,
+                        &gpu.driver_info,
+                    ),
+                    needs_dxgi_alt_enter_workaround(
+                        cfg!(target_os = "windows"),
+                        Backends::from(gpu.backend),
+                        gpu.vendor,
+                        &gpu.name,
+                        &gpu.driver,
+                        &gpu.driver_info,
+                    ),
+                    gpu.name.clone(),
+                    gpu.driver_info.clone(),
+                )
             })
-            .after(init_gpu_resource::<GpuPreprocessingSupport>),
-        );
+        else {
+            return;
+        };
+
+        if disable_gpu_preprocess && let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            info!("{gpu_name} ({gpu_driver_info}): disabling GPU mesh preprocessing");
+            render_app.insert_resource(GpuPreprocessingSupport {
+                max_supported_mode: GpuPreprocessingMode::None,
+            });
+            render_app.add_systems(
+                RenderStartup,
+                (|mut support: ResMut<GpuPreprocessingSupport>| {
+                    support.max_supported_mode = GpuPreprocessingMode::None;
+                })
+                .after(init_gpu_resource::<GpuPreprocessingSupport>),
+            );
+        }
+
+        if dxgi_alt_enter {
+            if app.remove_sub_app(RenderExtractApp).is_some() {
+                app.world_mut().remove_resource::<MainThreadExecutor>();
+                info!("{gpu_name}: disabling pipelined rendering on Windows Qualcomm Vulkan");
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+                windows::install_dxgi_alt_enter_guard(render_app);
+            }
+        }
     }
 }
 
@@ -1056,6 +1111,68 @@ mod tests {
             assert!(
                 !is_qualcomm_proprietary(vendor, name, driver, info),
                 "should not match {vendor:#x} {name} {driver} ({info})"
+            );
+        }
+    }
+
+    #[test]
+    fn qualcomm_windows_vulkan_enables_dxgi_alt_enter_workaround() {
+        assert!(needs_dxgi_alt_enter_workaround(
+            true,
+            Backends::VULKAN,
+            QUALCOMM_VENDOR_ID,
+            "Qualcomm(R) Adreno(TM) X1-85 GPU",
+            "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+            "Driver Build: 90468d5845",
+        ));
+
+        // DX12 calls MakeWindowAssociation itself; non-Windows, Mesa Turnip,
+        // and other GPU vendors don't hit Qualcomm's Vulkan ICD bug.
+        for (windows, backend, vendor, name, driver, info) in [
+            (
+                true,
+                Backends::DX12,
+                QUALCOMM_ACPI_VENDOR_ID,
+                "Qualcomm(R) Adreno(TM) X1-85 GPU",
+                "31.0.187.1",
+                "",
+            ),
+            (
+                false,
+                Backends::VULKAN,
+                QUALCOMM_VENDOR_ID,
+                "Adreno (TM) 840",
+                "Qualcomm Technologies Inc.",
+                "512.762.0",
+            ),
+            (
+                true,
+                Backends::VULKAN,
+                QUALCOMM_VENDOR_ID,
+                "Turnip Adreno (TM) X1-85",
+                "turnip",
+                "Mesa 26.2.6",
+            ),
+            (
+                true,
+                Backends::VULKAN,
+                INTEL_VENDOR_ID,
+                "Intel(R) Iris(R) Xe Graphics",
+                "Intel Corporation",
+                "101.6078",
+            ),
+            (
+                true,
+                Backends::VULKAN,
+                0x10DE,
+                "NVIDIA GeForce RTX 4070",
+                "NVIDIA",
+                "560.94",
+            ),
+        ] {
+            assert!(
+                !needs_dxgi_alt_enter_workaround(windows, backend, vendor, name, driver, info),
+                "should not match windows={windows} {backend:?} {vendor:#x} {name}"
             );
         }
     }
