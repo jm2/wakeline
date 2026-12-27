@@ -111,6 +111,9 @@ fn run() -> Result<(), String> {
         println!("{} on {a}", cfg.name);
         println!("waiting for {} player(s); {} bot(s)", cfg.humans, bots);
         println!("certificate fingerprint {}", fp.short());
+        if let Some(w) = &handle.discovery_warning {
+            eprintln!("warning: {w}");
+        }
         let addrs: Vec<String> = handle
             .lan_addrs()
             .into_iter()

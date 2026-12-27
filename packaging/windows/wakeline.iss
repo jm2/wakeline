@@ -79,4 +79,15 @@ Name: "{autoprograms}\Wakeline"; Filename: "{app}\wakeline.exe"
 Name: "{autodesktop}\Wakeline"; Filename: "{app}\wakeline.exe"; Tasks: desktopicon
 
 [Run]
+; Per-machine installs already hold administrator privileges, so add Private/Domain
+; inbound UDP rules for LAN hosting and discovery (per-user installs stay UAC-free
+; and let Windows Defender Firewall prompt when LAN play is used).
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Wakeline (LAN)"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Wakeline (LAN)"" dir=in action=allow program=""{app}\wakeline.exe"" protocol=UDP profile=private,domain"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Wakeline Server (LAN)"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Wakeline Server (LAN)"" dir=in action=allow program=""{app}\wakeline-server.exe"" protocol=UDP profile=private,domain"; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode
 Filename: "{app}\wakeline.exe"; Description: "{cm:LaunchProgram,Wakeline}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Wakeline (LAN)"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "RemoveWakelineFirewall"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Wakeline Server (LAN)"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "RemoveWakelineServerFirewall"

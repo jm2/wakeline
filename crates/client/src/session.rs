@@ -224,6 +224,9 @@ impl Session {
         match (cfg, &opts.mode) {
             (Some(cfg), _) => match net::start(cfg) {
                 Ok(h) => {
+                    if let Some(w) = &h.discovery_warning {
+                        warn!("{w}");
+                    }
                     s.link = Some(Conn::new(h.join_local(&opts.name)));
                     s.fingerprint = h.fingerprint;
                     s.reach = h.lan_addrs();
@@ -237,7 +240,12 @@ impl Session {
                 s.fingerprint = *pin;
             }
             (None, _) => match net::discovery::Browser::new() {
-                Ok(b) => s.browser = Some(b),
+                Ok(b) => {
+                    if let Some(w) = b.warning() {
+                        warn!("{w}");
+                    }
+                    s.browser = Some(b);
+                }
                 Err(e) => s.status = Status::Closed(format!("LAN discovery failed: {e}")),
             },
         }
@@ -369,10 +377,9 @@ impl Session {
     /// a dropped connection; at `now` (local µs).
     pub fn poll(&mut self, now: u64) {
         if let Some(b) = self.browser.as_mut() {
-            let found = b
-                .poll()
-                .into_iter()
-                .find(|g| g.info.major == proto::PROTOCOL_MAJOR && !g.addrs.is_empty());
+            let found = b.poll().into_iter().find(|g| {
+                g.info.major == proto::PROTOCOL_MAJOR && g.info.free > 0 && !g.addrs.is_empty()
+            });
             if let Some(g) = found {
                 // The first game found: mDNS isn't authenticated, so say
                 // which one, to check against what its host shows.

@@ -20,5 +20,9 @@
   <!-- LAN play: macOS asks before an app talks to the local network. -->
   <key>NSLocalNetworkUsageDescription</key>
   <string>Wakeline finds and hosts games on your local network.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_wakeline._udp</string>
+  </array>
 </dict>
 </plist>
