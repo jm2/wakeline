@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Android / Mali Vulkan: backport upstream `wgpu-hal` descriptor pool
+  fragmentation recovery (`gfx-rs/wgpu#10264` / `#11397`), fixing the crash
+  2–3 seconds after launch (`VK_ERROR_FRAGMENTED_POOL` hitting `unreachable!()`
+  at `wgpu-hal-30.0.2/src/vulkan/descriptor.rs:208`) on Mali GPUs (such as
+  Pixel 6a Mali-G78) and Adreno, along with `poolSizeCount == 0` hardening
+  (`gfx-rs/wgpu#10985`) and `VK_EXT_image_robustness` fallback
+  (`gfx-rs/wgpu#10291`).
+
 ## [0.1.4] - 2026-12-27
 
 ### Added
