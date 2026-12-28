@@ -31,3 +31,13 @@ opt-level = 3
 inherits = "release"
 strip = true
 lto = "thin"
+
+# Upstream Vulkan fixes missing from wgpu-hal 30.0.2 (remove once Bevy 0.20
+# can pick up wgpu-hal 30.0.3 or later):
+# - gfx-rs/wgpu#10264 / #11397: recover from VK_ERROR_FRAGMENTED_POOL and
+#   VK_ERROR_OUT_OF_POOL_MEMORY instead of hitting unreachable!() on Mali.
+# - gfx-rs/wgpu#10124 / #10985: avoid poolSizeCount == 0 on older Vulkan drivers.
+# - gfx-rs/wgpu#10291: fall back to VK_EXT_image_robustness on Mali when
+#   VK_EXT_robustness2 reports robustImageAccess2 == false.
+[patch.crates-io]
+wgpu-hal = { path = "patches/wgpu-hal" }
