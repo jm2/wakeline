@@ -106,6 +106,10 @@ fn transport() -> quinn::TransportConfig {
             .try_into()
             .expect("10 s fits"),
     ));
+    // Avoid kernel/driver UDP segmentation offload bugs (Windows USO has no
+    // runtime fallback in quinn-udp, and Android kernels can fail GSO with
+    // EIO); LAN game packets do not need GSO.
+    t.enable_segmentation_offload(false);
     t
 }
 

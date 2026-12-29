@@ -202,6 +202,17 @@ impl Menu {
         self.browser.is_some()
     }
 
+    /// The Host setup page is open (about to host on the LAN).
+    pub fn hosting_setup(&self) -> bool {
+        self.page == Some(Page::Host)
+    }
+
+    /// Show or clear a short status note under the current menu items.
+    #[cfg(target_os = "android")]
+    pub fn set_note(&mut self, note: Option<String>) {
+        self.note = note;
+    }
+
     /// Re-query the LAN for open games (Refresh button, or after Android
     /// acquires the Wi-Fi multicast lock).
     pub fn refresh_browser(&mut self) {
@@ -222,6 +233,15 @@ impl Menu {
                 Err(e) => self.note = Some(format!("LAN discovery isn't available: {e}")),
             }
         }
+    }
+
+    /// Recreate the LAN browser from scratch (after Android grants
+    /// `ACCESS_LOCAL_NETWORK`, so any mDNS daemon started before the grant
+    /// opens fresh multicast sockets).
+    #[cfg(target_os = "android")]
+    pub fn restart_browser(&mut self) {
+        self.browser = None;
+        self.refresh_browser();
     }
 
     pub fn open(&mut self, page: Page) {

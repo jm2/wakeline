@@ -39,5 +39,14 @@ lto = "thin"
 # - gfx-rs/wgpu#10124 / #10985: avoid poolSizeCount == 0 on older Vulkan drivers.
 # - gfx-rs/wgpu#10291: fall back to VK_EXT_image_robustness on Mali when
 #   VK_EXT_robustness2 reports robustImageAccess2 == false.
+# Upstream fixes missing from quinn-udp 0.5.16 (remove once quinn adopts
+# a quinn-udp release containing these fixes):
+# - quinn-rs/quinn#2719: fall back from ECN/cmsg sendmsg on EIO (Android 17).
+# - quinn-rs/quinn#2824: disable USO after probing UDP_SEND_MSG_SIZE on Windows.
+# - quinn-rs/quinn#2825: resolve WSARecvMsg per socket on Windows.
+# - quinn-rs/quinn#2922: query IPV6_V6ONLY only on IPv6 sockets on Windows.
+# - quinn-rs/quinn#2957: retry once without redundant IP_PKTINFO src_ip on
+#   Windows WSAEINVAL (10022) for wildcard IPv4 sockets.
 [patch.crates-io]
 wgpu-hal = { path = "patches/wgpu-hal" }
+quinn-udp = { path = "patches/quinn-udp" }
