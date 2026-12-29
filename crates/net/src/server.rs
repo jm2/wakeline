@@ -298,6 +298,7 @@ pub struct ServerHandle {
     pub fingerprint: Option<Fingerprint>,
     /// Non-fatal LAN discovery warning when advertising failed or degraded.
     pub discovery_warning: Option<String>,
+    discovery_blocked: Arc<AtomicBool>,
 }
 
 /// Start a server: the game loop, and the QUIC listener if `bind` is set.
@@ -355,12 +356,18 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         }
         _ => (None, None),
     };
+    let discovery_blocked = Arc::new(AtomicBool::new(
+        advert
+            .as_ref()
+            .is_some_and(discovery::Advert::permission_blocked),
+    ));
+    let blocked_t = discovery_blocked.clone();
     let advert_port = addr.map(|a| a.port());
     let (s, gclock) = (stop.clone(), clock.clone());
     let game = std::thread::Builder::new()
         .name("wakeline-game".into())
         .spawn(move || {
-            Game::new(cfg, gclock, advert, advert_port, fingerprint).run(rx, &waiting, s)
+            Game::new(cfg, gclock, advert, advert_port, fingerprint, blocked_t).run(rx, &waiting, s)
         })
         .map_err(|e| e.to_string())?;
     Ok(ServerHandle {
@@ -375,6 +382,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         addr,
         fingerprint,
         discovery_warning,
+        discovery_blocked,
     })
 }
 
@@ -411,6 +419,11 @@ impl ServerHandle {
     /// multicast lock or receives local-network permission).
     pub fn refresh_discovery(&self) {
         self.inbound.send(Inbound::RefreshAdvert);
+    }
+
+    /// Whether the OS appears to be blocking LAN discovery while hosting.
+    pub fn discovery_blocked(&self) -> bool {
+        self.discovery_blocked.load(Ordering::Relaxed)
     }
 
     /// Where others on the LAN can join this game, best first: the
@@ -566,6 +579,7 @@ struct Game {
     advert: Option<discovery::Advert>,
     advert_port: Option<u16>,
     advert_retry: Option<(Instant, u8)>,
+    discovery_blocked: Arc<AtomicBool>,
     fingerprint: Option<Fingerprint>,
     matches: u64,
     /// Every token this game has given out (the latest [`KNOWN_TOKENS`]).
@@ -579,6 +593,7 @@ impl Game {
         advert: Option<discovery::Advert>,
         advert_port: Option<u16>,
         fingerprint: Option<Fingerprint>,
+        discovery_blocked: Arc<AtomicBool>,
     ) -> Game {
         let starts_at = (cfg.humans == 0).then_some(0);
         Game {
@@ -590,6 +605,7 @@ impl Game {
             advert,
             advert_port,
             advert_retry: None,
+            discovery_blocked,
             fingerprint,
             matches: 0,
             known: VecDeque::new(),
@@ -642,6 +658,12 @@ impl Game {
             }
             self.stand_in_for_the_away();
             self.retry_advert();
+            self.discovery_blocked.store(
+                self.advert
+                    .as_ref()
+                    .is_some_and(discovery::Advert::permission_blocked),
+                Ordering::Relaxed,
+            );
             self.advance();
         }
     }
@@ -1594,7 +1616,14 @@ mod tests {
             bots: Vec::new(),
             ..ServerConfig::default()
         };
-        Game::new(cfg, Arc::new(GameClock::new()), None, None, None)
+        Game::new(
+            cfg,
+            Arc::new(GameClock::new()),
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     /// A player in the host's own process, at `ip`; its messages.

@@ -587,7 +587,10 @@ fn help(item: Item, s: &Settings, m: &Menu, session: &Session) -> String {
             crate::settings::Pacing::Vsync => "One frame per refresh. Smooth and power-saving, with the most latency.",
         }
         .into(),
-        Fullscreen => "Borderless fullscreen on the current display. Alt+Enter switches it at any time.".into(),
+        Fullscreen => format!(
+            "Borderless fullscreen on the current display. {} switches it at any time.",
+            crate::FULLSCREEN_KEY_LABEL
+        ),
         Pipelined => "Draws one frame while working out the next: more frames per second, one frame more latency. Takes effect when Wakeline next starts.".into(),
         Address if m.editing => format!("Type the host's address, then {}.", done_typing()),
         Address => format!(
@@ -1542,6 +1545,23 @@ pub fn refresh(
 
 // ---------- input and actions ----------
 
+/// Append filtered characters to a Name or Address text field up to its cap.
+fn append_field_text(dst: &mut String, src: &str, is_name: bool) {
+    let max = if is_name { NAME_MAX } else { 64 };
+    let mut len = dst.chars().count();
+    for c in src.chars() {
+        let ok = if is_name {
+            !c.is_control()
+        } else {
+            c.is_ascii_alphanumeric() || ".:-[]%".contains(c)
+        };
+        if ok && len < max {
+            dst.push(c);
+            len += 1;
+        }
+    }
+}
+
 /// Keyboard and gamepad navigation, text entry, and opening the match menu.
 #[allow(clippy::too_many_arguments)]
 pub fn navigate(
@@ -1557,20 +1577,40 @@ pub fn navigate(
     let pad = |b: GamepadButton| gamepads.iter().any(|g| g.just_pressed(b));
     let Some(page) = menu.page else {
         if *screen == Screen::Game
-            && (keys.just_pressed(KeyCode::Escape) || pad(GamepadButton::Start))
+            && ((!crate::has_non_shift_modifier(&keys) && keys.just_pressed(KeyCode::Escape))
+                || pad(GamepadButton::Start))
         {
             menu.open(Page::Paused);
         }
         return;
     };
 
-    // Alt+Enter switches fullscreen (lib.rs), so it neither selects nor
-    // finishes typing.
-    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     if menu.editing {
         let field = menu.items.get(menu.focus).copied();
         let mut done = pad(GamepadButton::South) || pad(GamepadButton::East);
+        // Paste (Command+V on macOS, Ctrl+V elsewhere).
+        if crate::paste_chord(&keys)
+            && let Some(raw) = crate::clipboard::read_text()
+        {
+            let cleaned = crate::clipboard::first_line_trimmed(&raw);
+            match field {
+                Some(Item::Name) => append_field_text(&mut settings.name, cleaned, true),
+                Some(Item::Address) => append_field_text(&mut settings.address, cleaned, false),
+                _ => {}
+            }
+        }
+        // The fullscreen chord (Command+Enter on macOS, Alt+Enter elsewhere) is
+        // not the end of typing, and Command/Control chords must not insert text
+        // (on macOS winit still fills `k.text` for Command+<letter>).
+        let fs_mod = crate::fullscreen_mod_pressed(&keys);
+        let cmd_or_ctrl = crate::has_command_or_control(&keys);
         for k in typed.iter().filter(|k| k.state.is_pressed()) {
+            if fs_mod && k.logical_key == Key::Enter {
+                continue;
+            }
+            if cmd_or_ctrl {
+                continue;
+            }
             let text = match field {
                 Some(Item::Name) => &mut settings.name,
                 Some(Item::Address) => &mut settings.address,
@@ -1580,23 +1620,14 @@ pub fn navigate(
                 }
             };
             match &k.logical_key {
-                Key::Enter if alt => {}
                 Key::Enter | Key::Escape | Key::Tab => done = true,
                 Key::Backspace => {
                     text.pop();
                 }
                 _ => {
-                    let name = field == Some(Item::Name);
-                    let max = if name { NAME_MAX } else { 64 };
-                    for c in k.text.iter().flat_map(|t| t.chars()) {
-                        let ok = if name {
-                            !c.is_control()
-                        } else {
-                            c.is_ascii_alphanumeric() || ".:-[]%".contains(c)
-                        };
-                        if ok && text.chars().count() < max {
-                            text.push(c);
-                        }
+                    let is_name = field == Some(Item::Name);
+                    if let Some(t) = &k.text {
+                        append_field_text(text, t, is_name);
                     }
                 }
             }
@@ -1632,7 +1663,8 @@ pub fn navigate(
         }
         None => menu.stick_wait = 0.0,
     }
-    let key = |codes: &[KeyCode]| codes.iter().any(|&c| keys.just_pressed(c));
+    let blocked_mod = crate::has_non_shift_modifier(&keys);
+    let key = |codes: &[KeyCode]| !blocked_mod && codes.iter().any(|&c| keys.just_pressed(c));
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let up = key(&[KeyCode::ArrowUp, KeyCode::KeyW])
         || (key(&[KeyCode::Tab]) && shift)
@@ -1648,9 +1680,8 @@ pub fn navigate(
     let right = key(&[KeyCode::ArrowRight, KeyCode::KeyD])
         || pad(GamepadButton::DPadRight)
         || stick_dir == Some(IVec2::X);
-    let ok = (!alt && key(&[KeyCode::Enter, KeyCode::NumpadEnter]))
-        || key(&[KeyCode::Space])
-        || pad(GamepadButton::South);
+    let ok =
+        key(&[KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) || pad(GamepadButton::South);
     let back = key(&[KeyCode::Escape]) || pad(GamepadButton::East);
 
     let n = menu.items.len().max(1);
@@ -1937,9 +1968,22 @@ pub fn watch(
                 g.info.major == proto::PROTOCOL_MAJOR && g.info.free > 0 && !g.addrs.is_empty()
             })
             .collect();
+        let blocked = b.permission_blocked();
         menu.found = found;
         let pages = join_pages(menu.found.len(), join_list_cap());
         menu.join_page = menu.join_page.min(pages - 1);
+        const DISCOVERY_BLOCKED_NOTE: &str = if cfg!(target_os = "macos") {
+            "Local network access is blocked. Enable Wakeline in System Settings > Privacy & Security > Local Network, then quit and reopen."
+        } else {
+            "LAN discovery appears blocked by the system firewall or permissions. Enter an address below."
+        };
+        if blocked && menu.found.is_empty() && menu.note.is_none() {
+            menu.note = Some(DISCOVERY_BLOCKED_NOTE.into());
+        } else if (!blocked || !menu.found.is_empty())
+            && menu.note.as_deref() == Some(DISCOVERY_BLOCKED_NOTE)
+        {
+            menu.note = None;
+        }
     }
 }
 
@@ -2049,5 +2093,16 @@ mod tests {
         assert_eq!(join_page_slice(9, 1, 4), 4..8);
         assert_eq!(join_page_slice(9, 2, 4), 8..9);
         assert_eq!(join_page_slice(9, 99, 4), 8..9);
+    }
+
+    #[test]
+    fn append_field_text_filters_and_caps_pasted_values() {
+        let mut addr = String::new();
+        append_field_text(&mut addr, "192.168.1.20:47430!?\n", false);
+        assert_eq!(addr, "192.168.1.20:47430");
+
+        let mut name = String::new();
+        append_field_text(&mut name, "Alice\t\nBob", true);
+        assert_eq!(name, "AliceBob");
     }
 }

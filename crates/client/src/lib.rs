@@ -10,6 +10,7 @@
 #[cfg(target_os = "android")]
 mod android;
 mod camera;
+mod clipboard;
 mod hud;
 mod input;
 mod menu;
@@ -392,7 +393,10 @@ pub fn run(cli: Launch) {
                 4096
             },
         })
-        .add_systems(PreUpdate, back_is_escape.after(InputSystems))
+        .add_systems(
+            PreUpdate,
+            (back_is_escape, fullscreen_shortcut, macos_window_shortcuts).after(InputSystems),
+        )
         .add_systems(
             Startup,
             (
@@ -433,7 +437,6 @@ pub fn run(cli: Launch) {
                 hud::fit_phone_hud,
                 menu::build,
                 menu::refresh,
-                fullscreen_shortcut,
                 apply_settings,
                 fit_ui,
                 soft_keyboard,
@@ -790,11 +793,80 @@ fn msaa(s: &Settings) -> Msaa {
     if s.msaa { Msaa::Sample4 } else { Msaa::Off }
 }
 
-/// Alt+Enter: into or out of fullscreen, anywhere in the game. It flips
-/// the saved setting, so the Settings page agrees and it's remembered.
+/// Platform shortcut convention: macOS uses Command (`Super`) for fullscreen
+/// (`Command+Enter`), paste (`Command+V`), close (`Command+W`), and minimize
+/// (`Command+M`); other desktop/windowed platforms use `Alt+Enter` and `Ctrl+V`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutStyle {
+    MacOs,
+    Standard,
+}
+
+pub(crate) const SHORTCUT_STYLE: ShortcutStyle = if cfg!(target_os = "macos") {
+    ShortcutStyle::MacOs
+} else {
+    ShortcutStyle::Standard
+};
+
+pub(crate) const FULLSCREEN_KEY_LABEL: &str = if cfg!(target_os = "macos") {
+    "Command+Enter"
+} else {
+    "Alt+Enter"
+};
+
+pub(crate) fn fullscreen_mod_for(keys: &ButtonInput<KeyCode>, style: ShortcutStyle) -> bool {
+    match style {
+        ShortcutStyle::MacOs => keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]),
+        ShortcutStyle::Standard => keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]),
+    }
+}
+
+pub(crate) fn fullscreen_mod_pressed(keys: &ButtonInput<KeyCode>) -> bool {
+    fullscreen_mod_for(keys, SHORTCUT_STYLE)
+}
+
+pub(crate) fn has_command_or_control(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ])
+}
+
+pub(crate) fn has_non_shift_modifier(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+    ])
+}
+
+pub(crate) fn paste_chord_for(keys: &ButtonInput<KeyCode>, style: ShortcutStyle) -> bool {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let cmd = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]);
+    let mods_ok = match style {
+        ShortcutStyle::MacOs => cmd && !ctrl && !alt && !shift,
+        ShortcutStyle::Standard => ctrl && !cmd && !alt && !shift,
+    };
+    mods_ok && keys.just_pressed(KeyCode::KeyV)
+}
+
+pub(crate) fn paste_chord(keys: &ButtonInput<KeyCode>) -> bool {
+    paste_chord_for(keys, SHORTCUT_STYLE)
+}
+
+/// Command+Enter (macOS) or Alt+Enter (other platforms): into or out of
+/// fullscreen, anywhere in the game. It flips the saved setting, so the
+/// Settings page agrees and it's remembered.
 #[cfg(not(target_os = "android"))]
-fn fullscreen_shortcut(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
-    if alt_enter(&keys) {
+fn fullscreen_shortcut(mut keys: ResMut<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
+    if fullscreen_chord_for(&mut keys, SHORTCUT_STYLE) {
         settings.fullscreen = !settings.fullscreen;
         settings.save();
     }
@@ -803,13 +875,72 @@ fn fullscreen_shortcut(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Set
 /// Alt+Enter where Android runs the game in a window, as on a laptop. How
 /// it's shown there is the system's to keep, not a setting of ours.
 #[cfg(target_os = "android")]
-fn fullscreen_shortcut(keys: Res<ButtonInput<KeyCode>>, mut recheck: ResMut<SystemBarRecheck>) {
-    if alt_enter(&keys) {
+fn fullscreen_shortcut(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut recheck: ResMut<SystemBarRecheck>,
+) {
+    if fullscreen_chord_for(&mut keys, SHORTCUT_STYLE) {
         if let Err(e) = android::toggle_fullscreen() {
             warn!("Couldn't switch fullscreen: {e}");
         } else {
             recheck.0 = Some(0.35);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowAction {
+    Close,
+    Minimize,
+}
+
+fn macos_window_action_for(
+    keys: &mut ButtonInput<KeyCode>,
+    style: ShortcutStyle,
+) -> Option<WindowAction> {
+    if style != ShortcutStyle::MacOs {
+        return None;
+    }
+    let cmd = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]);
+    let other = keys.any_pressed([
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+        KeyCode::ShiftLeft,
+        KeyCode::ShiftRight,
+    ]);
+    if !cmd || other {
+        return None;
+    }
+    if keys.just_pressed(KeyCode::KeyW) {
+        keys.clear_just_pressed(KeyCode::KeyW);
+        return Some(WindowAction::Close);
+    }
+    if keys.just_pressed(KeyCode::KeyM) {
+        keys.clear_just_pressed(KeyCode::KeyM);
+        return Some(WindowAction::Minimize);
+    }
+    None
+}
+
+/// Standard macOS window shortcuts (`Command+W` to close, `Command+M` to
+/// minimize), matching `Command+Q` and `Command+H` from winit's app menu.
+fn macos_window_shortcuts(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    match macos_window_action_for(&mut keys, SHORTCUT_STYLE) {
+        Some(WindowAction::Close) => {
+            exit.write(AppExit::Success);
+        }
+        Some(WindowAction::Minimize) => {
+            for mut w in &mut windows {
+                w.set_minimized(true);
+            }
+        }
+        None => {}
     }
 }
 
@@ -865,10 +996,18 @@ fn exit_if_finishing(mut life: MessageReader<AppLifecycle>, mut exit: MessageWri
     }
 }
 
-/// Enter pressed this frame with Alt held.
-fn alt_enter(keys: &ButtonInput<KeyCode>) -> bool {
-    keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
-        && keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
+/// Whether the platform fullscreen chord (`Command+Enter` on macOS,
+/// `Alt+Enter` elsewhere) was just pressed, and if so, consume the Enter press
+/// so the menu doesn't also act on it. Runs in `PreUpdate` before the menu.
+fn fullscreen_chord_for(keys: &mut ButtonInput<KeyCode>, style: ShortcutStyle) -> bool {
+    let enter = [KeyCode::Enter, KeyCode::NumpadEnter];
+    if !fullscreen_mod_for(keys, style) || !keys.any_just_pressed(enter) {
+        return false;
+    }
+    for k in enter {
+        keys.clear_just_pressed(k);
+    }
+    true
 }
 
 /// Settings changed in the menu take effect at once (pipelining aside).
@@ -1508,19 +1647,96 @@ mod tests {
     }
 
     #[test]
-    fn alt_enter_needs_both_keys_and_a_fresh_enter() {
-        let mut keys = ButtonInput::<KeyCode>::default();
-        keys.press(KeyCode::Enter);
-        assert!(!alt_enter(&keys), "Enter alone selects in the menu");
+    fn fullscreen_chord_respects_platform_and_consumes_enter() {
+        for (style, want_mods, ignore_mod) in [
+            (
+                ShortcutStyle::Standard,
+                [KeyCode::AltLeft, KeyCode::AltRight],
+                KeyCode::SuperLeft,
+            ),
+            (
+                ShortcutStyle::MacOs,
+                [KeyCode::SuperLeft, KeyCode::SuperRight],
+                KeyCode::AltLeft,
+            ),
+        ] {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::Enter);
+            assert!(
+                !fullscreen_chord_for(&mut keys, style),
+                "Enter alone selects in the menu"
+            );
+            assert!(keys.just_pressed(KeyCode::Enter));
 
-        let mut keys = ButtonInput::<KeyCode>::default();
-        keys.press(KeyCode::AltRight);
-        keys.press(KeyCode::NumpadEnter);
-        assert!(alt_enter(&keys));
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(ignore_mod);
+            keys.clear();
+            keys.press(KeyCode::Enter);
+            assert!(!fullscreen_chord_for(&mut keys, style));
+            assert!(keys.just_pressed(KeyCode::Enter));
 
-        // Holding both doesn't flip it again every frame.
-        keys.clear();
-        assert!(!alt_enter(&keys));
+            for (modifier, enter) in [
+                (want_mods[0], KeyCode::Enter),
+                (want_mods[1], KeyCode::NumpadEnter),
+            ] {
+                let mut keys = ButtonInput::<KeyCode>::default();
+                keys.press(modifier);
+                keys.clear();
+                keys.press(enter);
+                assert!(fullscreen_chord_for(&mut keys, style));
+                assert!(!keys.just_pressed(enter) && keys.pressed(enter));
+
+                // Holding both doesn't flip it again every frame.
+                keys.clear();
+                assert!(!fullscreen_chord_for(&mut keys, style));
+            }
+        }
+    }
+
+    #[test]
+    fn macos_window_and_paste_shortcuts_follow_platform_conventions() {
+        for (key, expected) in [
+            (KeyCode::KeyW, WindowAction::Close),
+            (KeyCode::KeyM, WindowAction::Minimize),
+        ] {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::SuperLeft);
+            keys.clear();
+            keys.press(key);
+            assert_eq!(
+                macos_window_action_for(&mut keys, ShortcutStyle::Standard),
+                None
+            );
+            assert_eq!(
+                macos_window_action_for(&mut keys, ShortcutStyle::MacOs),
+                Some(expected)
+            );
+            assert!(!keys.just_pressed(key));
+
+            let mut keys = ButtonInput::<KeyCode>::default();
+            keys.press(KeyCode::SuperLeft);
+            keys.press(KeyCode::ShiftLeft);
+            keys.clear();
+            keys.press(key);
+            assert_eq!(
+                macos_window_action_for(&mut keys, ShortcutStyle::MacOs),
+                None
+            );
+        }
+
+        let mut cmd_v = ButtonInput::<KeyCode>::default();
+        cmd_v.press(KeyCode::SuperLeft);
+        cmd_v.clear();
+        cmd_v.press(KeyCode::KeyV);
+        assert!(paste_chord_for(&cmd_v, ShortcutStyle::MacOs));
+        assert!(!paste_chord_for(&cmd_v, ShortcutStyle::Standard));
+
+        let mut ctrl_v = ButtonInput::<KeyCode>::default();
+        ctrl_v.press(KeyCode::ControlLeft);
+        ctrl_v.clear();
+        ctrl_v.press(KeyCode::KeyV);
+        assert!(paste_chord_for(&ctrl_v, ShortcutStyle::Standard));
+        assert!(!paste_chord_for(&ctrl_v, ShortcutStyle::MacOs));
     }
 
     /// Landscape phones (in dp, some less a navigation bar) show the touch

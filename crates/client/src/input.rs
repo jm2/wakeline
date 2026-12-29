@@ -39,8 +39,9 @@ pub fn ride(
 ) {
     let mut turns = Vec::new();
     let mut camera = false;
+    let no_mod = !crate::has_non_shift_modifier(&keys);
     for k in keys_in.read() {
-        if k.state != ButtonState::Pressed || k.repeat {
+        if !no_mod || k.state != ButtonState::Pressed || k.repeat {
             continue;
         }
         if LEFT.contains(&k.key_code) {
@@ -73,8 +74,7 @@ pub fn ride(
     if pad(GamepadButton::North) {
         camera = true;
     }
-    let brake = keys.any_pressed(BRAKE)
-        || keys.pressed(KeyCode::ShiftRight)
+    let brake = (no_mod && (keys.any_pressed(BRAKE) || keys.pressed(KeyCode::ShiftRight)))
         || held(GamepadButton::LeftTrigger2)
         || held(GamepadButton::RightTrigger2)
         || held(GamepadButton::South)

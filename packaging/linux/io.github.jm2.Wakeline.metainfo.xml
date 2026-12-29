@@ -52,6 +52,12 @@
     <content_attribute id="social-info">mild</content_attribute>
   </content_rating>
   <releases>
+    <release version="0.1.7" date="2026-12-29">
+      <url type="details">https://github.com/jm2/wakeline/releases/tag/v0.1.7</url>
+      <description>
+        <p>Switches macOS LAN discovery to native Bonjour (DNS-SD via libSystem) so Local Network Privacy honors Info.plist and surfaces blocked permissions in the lobby and Join menu; switches macOS fullscreen toggle to Command+Enter, adds Command+W/Command+M window shortcuts, adds clipboard paste (Command+V / Ctrl+V) in menu text fields, and prevents Command/Control chords from leaking into text entry, menus, or gameplay.</p>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-29">
       <url type="details">https://github.com/jm2/wakeline/releases/tag/v0.1.6</url>
     </release>

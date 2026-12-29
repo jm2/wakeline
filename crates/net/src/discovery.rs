@@ -12,11 +12,21 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+
+#[cfg(target_os = "macos")]
+#[path = "discovery_macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+use macos::{MdnsAdvert, MdnsBrowser};
 
 use crate::tls::Fingerprint;
 
 pub const SERVICE: &str = "_wakeline._udp.local.";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const SERVICE_REGTYPE: &str = "_wakeline._udp";
 
 /// UDP port used for LAN broadcast discovery probes (separate from the QUIC
 /// game port so custom `--port` hosts are still found).
@@ -399,8 +409,151 @@ fn decode_reply(buf: &[u8]) -> Option<(GameInfo, u16)> {
     ))
 }
 
+// ---------- DNS-SD helpers (shared with macOS Bonjour and tested everywhere) ----------
+
+/// `kDNSServiceErr_PolicyDenied` (-65570) and `kDNSServiceErr_NoAuth` (-65555)
+/// from Apple's `<dns_sd.h>`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DNS_SD_ERR_POLICY_DENIED: i32 = -65570;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DNS_SD_ERR_NO_AUTH: i32 = -65555;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_dns_sd_policy_denied(err: i32) -> bool {
+    matches!(err, DNS_SD_ERR_POLICY_DENIED | DNS_SD_ERR_NO_AUTH)
+}
+
+/// Whether a UDP `send_to` error on a LAN target indicates local-network
+/// permission/policy blocking. On macOS 15+, Local Network Privacy surfaces
+/// blocked LAN UDP sends as `EHOSTUNREACH` (65) or `EPERM` (1).
+fn is_lan_send_blocked_raw(kind: ErrorKind, raw: Option<i32>, macos: bool) -> bool {
+    if kind == ErrorKind::PermissionDenied {
+        return true;
+    }
+    if macos && matches!(raw, Some(1 | 13 | 65)) {
+        return true;
+    }
+    false
+}
+
+fn is_lan_send_blocked(err: &std::io::Error) -> bool {
+    is_lan_send_blocked_raw(err.kind(), err.raw_os_error(), cfg!(target_os = "macos"))
+}
+
+/// Encode [`GameInfo`] as an RFC 6763 DNS-SD TXT record (`<len><key=value>...`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn encode_txt_record(info: &GameInfo) -> Vec<u8> {
+    let major = info.major.to_string();
+    let free = info.free.to_string();
+    let seats = info.seats.to_string();
+    let fp = info.fingerprint.map(Fingerprint::to_hex);
+    let mut entries: Vec<(&str, &str)> = vec![
+        ("v", &major),
+        ("name", &info.name),
+        ("rules", &info.ruleset),
+        ("free", &free),
+        ("seats", &seats),
+    ];
+    if let Some(ref hex) = fp {
+        entries.push(("fp", hex));
+    }
+    let mut out = Vec::with_capacity(160);
+    for (k, v) in entries {
+        let overhead = k.len().saturating_add(1);
+        if overhead >= 255 {
+            continue;
+        }
+        let val = truncate_utf8(v, 255 - overhead);
+        let len = (overhead + val.len()) as u8;
+        out.push(len);
+        out.extend_from_slice(k.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(val);
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+/// Decode an RFC 6763 DNS-SD TXT record into key/value strings.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn decode_txt_record(mut bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    while let Some((&len, rest)) = bytes.split_first() {
+        let n = usize::from(len);
+        if n > rest.len() {
+            break;
+        }
+        let (item, tail) = rest.split_at(n);
+        bytes = tail;
+        if let Some(eq) = item.iter().position(|&b| b == b'=')
+            && let (Ok(k), Ok(v)) = (
+                std::str::from_utf8(&item[..eq]),
+                std::str::from_utf8(&item[eq + 1..]),
+            )
+            && !k.is_empty()
+        {
+            out.entry(k.to_ascii_lowercase())
+                .or_insert_with(|| v.to_string());
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn game_info_from_props(
+    props: &BTreeMap<String, String>,
+    fallback_name: &str,
+) -> GameInfo {
+    let get = |k: &str| props.get(k).map(String::as_str);
+    let raw_name = get("name").unwrap_or(fallback_name);
+    GameInfo {
+        name: proto::clean_text(raw_name, 40),
+        major: get("v").and_then(|v| v.parse().ok()).unwrap_or(u16::MAX),
+        ruleset: proto::clean_text(get("rules").unwrap_or_default(), 16),
+        free: get("free").and_then(|v| v.parse().ok()).unwrap_or(0),
+        seats: get("seats").and_then(|v| v.parse().ok()).unwrap_or(0),
+        fingerprint: get("fp").and_then(Fingerprint::from_hex),
+    }
+}
+
+/// Parse an IPv4 (`AF_INET = 2`) or IPv6 (`AF_INET6 = 30`) address from a
+/// BSD/macOS `sockaddr` byte slice.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_bsd_sockaddr(sa_family: u8, bytes: &[u8]) -> Option<IpAddr> {
+    const AF_INET_BSD: u8 = 2;
+    const AF_INET6_BSD: u8 = 30;
+    match sa_family {
+        AF_INET_BSD if bytes.len() >= 8 => Some(IpAddr::V4(Ipv4Addr::new(
+            bytes[4], bytes[5], bytes[6], bytes[7],
+        ))),
+        AF_INET6_BSD if bytes.len() >= 24 => {
+            let octets: [u8; 16] = bytes[8..24].try_into().ok()?;
+            Some(IpAddr::V6(std::net::Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) enum MdnsError {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    PolicyDenied,
+    Other(String),
+}
+
+impl std::fmt::Display for MdnsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MdnsError::PolicyDenied => f.write_str("local network access denied by system policy"),
+            MdnsError::Other(s) => f.write_str(s),
+        }
+    }
+}
+
 // ---------- Advert (mDNS + UDP responder) ----------
 
+#[cfg(not(target_os = "macos"))]
 struct MdnsAdvert {
     daemon: ServiceDaemon,
     fullname: String,
@@ -410,16 +563,19 @@ struct MdnsAdvert {
     port: u16,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl MdnsAdvert {
-    fn start(info: &GameInfo, port: u16) -> Result<MdnsAdvert, String> {
-        let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
+    fn start(info: &GameInfo, port: u16) -> Result<MdnsAdvert, MdnsError> {
+        let daemon = ServiceDaemon::new().map_err(|e| MdnsError::Other(e.to_string()))?;
         // Instance names must be unique on the LAN: add a random suffix.
         let tag: u32 = rand_tag();
         let instance = format!("{} {:04x}", sanitize(&info.name), tag & 0xffff);
         let host = format!("wakeline-{tag:08x}.local.");
-        let svc = service(info, &instance, &host, port)?;
+        let svc = service(info, &instance, &host, port).map_err(MdnsError::Other)?;
         let fullname = svc.get_fullname().to_string();
-        daemon.register(svc).map_err(|e| e.to_string())?;
+        daemon
+            .register(svc)
+            .map_err(|e| MdnsError::Other(e.to_string()))?;
         Ok(MdnsAdvert {
             daemon,
             fullname,
@@ -445,8 +601,13 @@ impl MdnsAdvert {
             }
         }
     }
+
+    fn permission_blocked(&self) -> bool {
+        false
+    }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for MdnsAdvert {
     fn drop(&mut self) {
         let _ = self.daemon.unregister(&self.fullname);
@@ -457,6 +618,7 @@ impl Drop for MdnsAdvert {
 struct UdpResponder {
     free: Arc<AtomicU16>,
     stop: Arc<AtomicBool>,
+    send_blocked: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     #[cfg(test)]
     bound: SocketAddr,
@@ -471,8 +633,10 @@ impl UdpResponder {
         let bound = sock.local_addr().map_err(|e| e.to_string())?;
         let free = Arc::new(AtomicU16::new(info.free));
         let stop = Arc::new(AtomicBool::new(false));
+        let send_blocked = Arc::new(AtomicBool::new(false));
         let free_t = free.clone();
         let stop_t = stop.clone();
+        let blocked_t = send_blocked.clone();
         let info = info.clone();
         let thread = std::thread::Builder::new()
             .name("wakeline-disc".into())
@@ -497,7 +661,17 @@ impl UdpResponder {
                             }
                             sent += 1;
                             let reply = encode_reply(&info, open, game_port);
-                            let _ = sock.send_to(&reply, src);
+                            match sock.send_to(&reply, src) {
+                                Ok(_) => {
+                                    if !src.ip().is_loopback() {
+                                        blocked_t.store(false, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(e) if !src.ip().is_loopback() && is_lan_send_blocked(&e) => {
+                                    blocked_t.store(true, Ordering::Relaxed);
+                                }
+                                Err(_) => {}
+                            }
                         }
                         Err(e)
                             if matches!(
@@ -514,6 +688,7 @@ impl UdpResponder {
         Ok(UdpResponder {
             free,
             stop,
+            send_blocked,
             thread: Some(thread),
             #[cfg(test)]
             bound,
@@ -522,6 +697,10 @@ impl UdpResponder {
 
     fn set_open(&self, open: u16) {
         self.free.store(open, Ordering::Relaxed);
+    }
+
+    fn permission_blocked(&self) -> bool {
+        self.send_blocked.load(Ordering::Relaxed)
     }
 }
 
@@ -538,6 +717,7 @@ impl Drop for UdpResponder {
 pub struct Advert {
     mdns: Option<MdnsAdvert>,
     udp: Option<UdpResponder>,
+    mdns_blocked: bool,
     warning: Option<String>,
 }
 
@@ -548,22 +728,28 @@ pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, String> {
         (Ok(m), Ok(u)) => Ok(Advert {
             mdns: Some(m),
             udp: Some(u),
+            mdns_blocked: false,
             warning: None,
         }),
         (Ok(m), Err(eu)) => Ok(Advert {
             mdns: Some(m),
             udp: None,
+            mdns_blocked: false,
             warning: Some(format!(
                 "UDP broadcast discovery unavailable ({eu}); using mDNS only"
             )),
         }),
-        (Err(em), Ok(u)) => Ok(Advert {
-            mdns: None,
-            udp: Some(u),
-            warning: Some(format!(
-                "mDNS discovery unavailable ({em}); using UDP broadcast only"
-            )),
-        }),
+        (Err(em), Ok(u)) => {
+            let mdns_blocked = matches!(em, MdnsError::PolicyDenied);
+            Ok(Advert {
+                mdns: None,
+                udp: Some(u),
+                mdns_blocked,
+                warning: Some(format!(
+                    "mDNS discovery unavailable ({em}); using UDP broadcast only"
+                )),
+            })
+        }
         (Err(em), Err(eu)) => Err(format!("mDNS: {em}; UDP: {eu}")),
     }
 }
@@ -575,13 +761,30 @@ impl Advert {
         self.warning.as_deref()
     }
 
+    /// Whether the OS appears to be blocking LAN discovery (for example macOS
+    /// Local Network Privacy `kDNSServiceErr_PolicyDenied` or blocked UDP
+    /// probe replies).
+    pub fn permission_blocked(&self) -> bool {
+        self.mdns_blocked
+            || self
+                .mdns
+                .as_ref()
+                .is_some_and(MdnsAdvert::permission_blocked)
+            || self
+                .udp
+                .as_ref()
+                .is_some_and(UdpResponder::permission_blocked)
+    }
+
     /// Keep the advert in step with the lobby: withdraw it when no seat is
     /// open (full, or started), so browsers only list games they can join,
     /// and announce it again, under a fresh name, if seats open up.
     ///
-    /// The mDNS open-seat count isn't updated in place: registering over our
-    /// own live record makes the daemon see a name conflict and list the game
-    /// twice. The UDP responder updates its live count atomically.
+    /// On non-macOS (`mdns-sd`), the open-seat count isn't updated in place:
+    /// registering over our own live record makes the daemon see a name
+    /// conflict and list the game twice. Native macOS Bonjour updates its
+    /// primary TXT record in place, and the UDP responder updates its live
+    /// count atomically.
     pub fn set_open(&mut self, open: u16) {
         if let Some(m) = self.mdns.as_mut() {
             m.set_open(open);
@@ -592,6 +795,7 @@ impl Advert {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn service(info: &GameInfo, instance: &str, host: &str, port: u16) -> Result<ServiceInfo, String> {
     let mut props = vec![
         ("v".to_string(), info.major.to_string()),
@@ -670,16 +874,20 @@ fn merge_found(mdns: &[Found], udp: &[Found]) -> Vec<Found> {
     list
 }
 
+#[cfg(not(target_os = "macos"))]
 struct MdnsBrowser {
     daemon: ServiceDaemon,
     rx: mdns_sd::Receiver<ServiceEvent>,
     games: BTreeMap<String, Found>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl MdnsBrowser {
-    fn new() -> Result<MdnsBrowser, String> {
-        let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
-        let rx = daemon.browse(SERVICE).map_err(|e| e.to_string())?;
+    fn new() -> Result<MdnsBrowser, MdnsError> {
+        let daemon = ServiceDaemon::new().map_err(|e| MdnsError::Other(e.to_string()))?;
+        let rx = daemon
+            .browse(SERVICE)
+            .map_err(|e| MdnsError::Other(e.to_string()))?;
         Ok(MdnsBrowser {
             daemon,
             rx,
@@ -738,8 +946,17 @@ impl MdnsBrowser {
         }
         removed
     }
+
+    fn values(&self) -> Vec<Found> {
+        self.games.values().cloned().collect()
+    }
+
+    fn permission_blocked(&self) -> bool {
+        false
+    }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for MdnsBrowser {
     fn drop(&mut self) {
         let _ = self.daemon.stop_browse(SERVICE);
@@ -800,6 +1017,7 @@ struct UdpBrowser {
     discovery_port: u16,
     custom_targets: bool,
     last_probe: Option<Instant>,
+    send_blocked: bool,
     games: Vec<UdpEntry>,
 }
 
@@ -816,6 +1034,7 @@ impl UdpBrowser {
             discovery_port,
             custom_targets: false,
             last_probe: None,
+            send_blocked: false,
             games: Vec::new(),
         };
         b.send_probes();
@@ -832,6 +1051,7 @@ impl UdpBrowser {
             discovery_port: 0,
             custom_targets: true,
             last_probe: None,
+            send_blocked: false,
             games: Vec::new(),
         };
         b.send_probes();
@@ -840,14 +1060,31 @@ impl UdpBrowser {
 
     fn send_probes(&mut self) {
         let probe = encode_probe(proto::PROTOCOL_MAJOR);
+        let mut lan_attempted = 0usize;
+        let mut lan_blocked = 0usize;
+        let mut lan_ok = 0usize;
         for &target in &self.targets {
-            let _ = self.sock.send_to(&probe, target);
+            let is_lan = !target.ip().is_loopback();
+            if is_lan {
+                lan_attempted += 1;
+            }
+            match self.sock.send_to(&probe, target) {
+                Ok(_) if is_lan => lan_ok += 1,
+                Err(e) if is_lan && is_lan_send_blocked(&e) => lan_blocked += 1,
+                _ => {}
+            }
+        }
+        if lan_ok > 0 {
+            self.send_blocked = false;
+        } else if lan_attempted > 0 && lan_blocked == lan_attempted {
+            self.send_blocked = true;
         }
         self.last_probe = Some(Instant::now());
     }
 
     fn refresh(&mut self) {
         self.games.clear();
+        self.send_blocked = false;
         if !self.custom_targets {
             self.targets = broadcast_targets(self.discovery_port);
         }
@@ -915,6 +1152,9 @@ impl UdpBrowser {
                     let Some((info, game_port)) = decode_reply(&buf[..n]) else {
                         continue;
                     };
+                    if !src.ip().is_loopback() {
+                        self.send_blocked = false;
+                    }
                     let addr = SocketAddr::new(src.ip(), game_port);
                     self.record_reply(info, addr, now, local_subnets);
                 }
@@ -927,6 +1167,10 @@ impl UdpBrowser {
     fn values(&self) -> Vec<Found> {
         self.games.iter().map(UdpEntry::to_found).collect()
     }
+
+    fn permission_blocked(&self) -> bool {
+        self.send_blocked
+    }
 }
 
 /// Browses for games over both mDNS and UDP LAN probes. Call [`Browser::poll`]
@@ -934,6 +1178,7 @@ impl UdpBrowser {
 pub struct Browser {
     mdns: Option<MdnsBrowser>,
     udp: Option<UdpBrowser>,
+    mdns_blocked: bool,
     local_subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
     warning: Option<String>,
     _firewall: FirewallNudge,
@@ -949,6 +1194,7 @@ impl Browser {
             (Ok(m), Ok(u)) => Ok(Browser {
                 mdns: Some(m),
                 udp: Some(u),
+                mdns_blocked: false,
                 local_subnets,
                 warning: None,
                 _firewall: firewall,
@@ -956,17 +1202,22 @@ impl Browser {
             (Ok(m), Err(eu)) => Ok(Browser {
                 mdns: Some(m),
                 udp: None,
+                mdns_blocked: false,
                 local_subnets,
                 warning: Some(format!("UDP broadcast unavailable ({eu}); using mDNS only")),
                 _firewall: firewall,
             }),
-            (Err(em), Ok(u)) => Ok(Browser {
-                mdns: None,
-                udp: Some(u),
-                local_subnets,
-                warning: Some(format!("mDNS unavailable ({em}); using UDP broadcast only")),
-                _firewall: firewall,
-            }),
+            (Err(em), Ok(u)) => {
+                let mdns_blocked = matches!(em, MdnsError::PolicyDenied);
+                Ok(Browser {
+                    mdns: None,
+                    udp: Some(u),
+                    mdns_blocked,
+                    local_subnets,
+                    warning: Some(format!("mDNS unavailable ({em}); using UDP broadcast only")),
+                    _firewall: firewall,
+                })
+            }
             (Err(em), Err(eu)) => Err(format!("mDNS: {em}; UDP: {eu}")),
         }
     }
@@ -974,6 +1225,21 @@ impl Browser {
     /// Non-fatal note if only one discovery backend is active.
     pub fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
+    }
+
+    /// Whether the OS appears to be blocking LAN discovery (for example macOS
+    /// Local Network Privacy `kDNSServiceErr_PolicyDenied` or blocked UDP
+    /// broadcast probes).
+    pub fn permission_blocked(&self) -> bool {
+        self.mdns_blocked
+            || self
+                .mdns
+                .as_ref()
+                .is_some_and(MdnsBrowser::permission_blocked)
+            || self
+                .udp
+                .as_ref()
+                .is_some_and(UdpBrowser::permission_blocked)
     }
 
     /// Clear cached entries and actively re-query both mDNS and UDP broadcast.
@@ -998,10 +1264,10 @@ impl Browser {
             }
             u.poll(&self.local_subnets);
         }
-        let mdns_list: Vec<Found> = self
+        let mdns_list = self
             .mdns
             .as_ref()
-            .map_or_else(Vec::new, |m| m.games.values().cloned().collect());
+            .map_or_else(Vec::new, MdnsBrowser::values);
         let udp_list = self.udp.as_ref().map_or_else(Vec::new, UdpBrowser::values);
         merge_found(&mdns_list, &udp_list)
     }
@@ -1304,5 +1570,79 @@ mod tests {
         let from_zero = firewall_nudge_ports(0);
         assert_eq!(from_zero[0], DISCOVERY_PORT);
         assert!(from_zero.iter().all(|&p| p != 0));
+    }
+
+    #[test]
+    fn txt_record_round_trips_and_handles_edge_cases() {
+        let info = GameInfo {
+            name: "Alex's race".into(),
+            major: proto::PROTOCOL_MAJOR,
+            ruleset: "standing".into(),
+            free: 2,
+            seats: 4,
+            fingerprint: Some(Fingerprint([0xCD; 32])),
+        };
+        let encoded = encode_txt_record(&info);
+        let props = decode_txt_record(&encoded);
+        assert_eq!(game_info_from_props(&props, "fallback"), info);
+
+        // Truncated/garbage TXT bytes never panic and stop cleanly.
+        let mut truncated = encoded.clone();
+        truncated.pop();
+        let partial = decode_txt_record(&truncated);
+        assert_eq!(partial.get("name").map(String::as_str), Some("Alex's race"));
+        assert!(decode_txt_record(&[0]).is_empty());
+        assert!(decode_txt_record(&[200, b'a', b'=', b'b']).is_empty());
+
+        // Oversized UTF-8 value truncates on a character boundary to <= 255 bytes.
+        let long = GameInfo {
+            name: "é".repeat(200),
+            ..info
+        };
+        let encoded_long = encode_txt_record(&long);
+        let props_long = decode_txt_record(&encoded_long);
+        let decoded_name = props_long.get("name").expect("name key");
+        assert!(decoded_name.len() <= 250);
+        assert!(decoded_name.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn bsd_sockaddr_parses_ipv4_and_ipv6() {
+        let mut v4 = [0u8; 16];
+        v4[0] = 16;
+        v4[1] = 2;
+        v4[4..8].copy_from_slice(&[192, 168, 1, 42]);
+        assert_eq!(parse_bsd_sockaddr(2, &v4), Some(ip("192.168.1.42")));
+        assert_eq!(parse_bsd_sockaddr(2, &v4[..7]), None);
+
+        let mut v6 = [0u8; 28];
+        v6[0] = 28;
+        v6[1] = 30;
+        v6[8..24].copy_from_slice(&std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 7).octets());
+        assert_eq!(parse_bsd_sockaddr(30, &v6), Some(ip("fd00::7")));
+        assert_eq!(parse_bsd_sockaddr(30, &v6[..23]), None);
+        assert_eq!(parse_bsd_sockaddr(99, &v6), None);
+    }
+
+    #[test]
+    fn policy_and_send_block_classifiers_cover_macos_errors() {
+        assert!(is_dns_sd_policy_denied(-65570));
+        assert!(is_dns_sd_policy_denied(-65555));
+        assert!(!is_dns_sd_policy_denied(0));
+        assert!(!is_dns_sd_policy_denied(-65554));
+
+        assert!(is_lan_send_blocked_raw(
+            ErrorKind::PermissionDenied,
+            None,
+            false
+        ));
+        assert!(is_lan_send_blocked_raw(ErrorKind::Other, Some(65), true));
+        assert!(is_lan_send_blocked_raw(ErrorKind::Other, Some(1), true));
+        assert!(!is_lan_send_blocked_raw(ErrorKind::Other, Some(65), false));
+        assert!(!is_lan_send_blocked_raw(
+            ErrorKind::WouldBlock,
+            Some(35),
+            true
+        ));
     }
 }
