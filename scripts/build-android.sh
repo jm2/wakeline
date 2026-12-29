@@ -101,7 +101,13 @@ for abi in "${abis[@]}"; do
     done
 done
 
-sed "s/@VERSION@/$version/g" packaging/android/AndroidManifest.xml > "$work/AndroidManifest.xml"
+# Android's Local Network Permission docs specify omitting ACCESS_LOCAL_NETWORK
+# when targeting SDK 36 or lower (where INTERNET grants implicit LAN access).
+if ((api_target < 37)); then
+    sed -e "s/@VERSION@/$version/g" -e '/ACCESS_LOCAL_NETWORK/d' packaging/android/AndroidManifest.xml > "$work/AndroidManifest.xml"
+else
+    sed "s/@VERSION@/$version/g" packaging/android/AndroidManifest.xml > "$work/AndroidManifest.xml"
+fi
 "$tools/aapt2" compile --dir packaging/android/res -o "$work/res.zip"
 # An APK holds the manifest and resource table in Android's binary XML; a
 # bundle holds them as protocol buffers, which bundletool turns into

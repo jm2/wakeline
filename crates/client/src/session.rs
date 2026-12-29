@@ -105,6 +105,9 @@ pub struct Session {
     token: Option<SeatToken>,
     /// The connection dropped mid-match; trying to get back in.
     pub retry: Option<Retry>,
+    /// On Android 17+, `ACCESS_LOCAL_NETWORK` has not yet been granted for this
+    /// LAN session.
+    pub local_net_denied: bool,
     pub status: Status,
     pub host_name: String,
     pub fingerprint: Option<Fingerprint>,
@@ -158,6 +161,7 @@ impl Session {
             remote: None,
             token: None,
             retry: None,
+            local_net_denied: false,
             status: Status::Connecting,
             host_name: String::new(),
             fingerprint: None,
@@ -258,6 +262,37 @@ impl Session {
     pub fn on_lan(&self) -> bool {
         self.browser.is_some()
             || (self.hosting.is_some() && matches!(self.opts.mode, Mode::Host { .. }))
+    }
+
+    /// This session uses the local network (hosting, browsing, or joining).
+    #[cfg(target_os = "android")]
+    pub fn uses_local_network(&self) -> bool {
+        self.on_lan() || self.remote.is_some()
+    }
+
+    /// Re-announce a hosted LAN advert or re-probe a `--find` browser (for
+    /// example after Android acquires its Wi-Fi multicast lock or receives
+    /// local-network permission), and retry a pending remote join if it was
+    /// blocked before permission was granted.
+    pub fn refresh_lan(&mut self) {
+        if let Some(h) = &self.hosting
+            && matches!(self.opts.mode, Mode::Host { .. })
+        {
+            h.refresh_discovery();
+        }
+        if let Some(b) = &mut self.browser {
+            b.refresh();
+        }
+        if matches!(self.status, Status::Connecting | Status::Closed(_))
+            && let Some(addr) = self.remote
+        {
+            let pin = match self.opts.mode {
+                Mode::Join { pin, .. } => pin,
+                _ => self.fingerprint,
+            };
+            self.link = Some(Conn::new(net::connect(addr, pin, &self.opts.name)));
+            self.status = Status::Connecting;
+        }
     }
 
     /// The host has paused the game (its app is in a phone's background).

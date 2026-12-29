@@ -60,24 +60,58 @@ pub struct GameInfo {
     pub fingerprint: Option<Fingerprint>,
 }
 
-/// Windows Defender Firewall (WFP) only triggers its interactive "Allow
-/// access" dialog proactively on TCP `listen()` (`FWPM_LAYER_ALE_AUTH_LISTEN`),
-/// not on UDP `bind()`. Because our game transport (QUIC) and LAN discovery
-/// (mDNS + UDP broadcast) are UDP-only, binding and immediately dropping an
-/// ephemeral wildcard TCP listener once per process when starting LAN host or
-/// browse nudges Windows to show the standard prompt (which allows both TCP
-/// and UDP for this binary).
-#[cfg(windows)]
-pub fn nudge_windows_firewall() {
-    static NUDGED: std::sync::Once = std::sync::Once::new();
-    NUDGED.call_once(|| {
-        let _ = std::net::TcpListener::bind("0.0.0.0:0");
-    });
+/// Candidate non-zero TCP ports tried when nudging Windows Defender Firewall.
+///
+/// Windows Defender Firewall (`NotifyOnListen` / Event 5031) ignores sockets
+/// bound to ephemeral port `0` and can miss sockets closed immediately after
+/// `listen()`. Binding an explicit non-zero port on `0.0.0.0` and keeping the
+/// listener open while hosting or browsing triggers the standard "Allow
+/// access" dialog (which allows both TCP and UDP for this binary).
+#[cfg(any(windows, test))]
+fn firewall_nudge_ports(preferred: u16) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(11);
+    let mut push = |p: u16| {
+        if p != 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    };
+    push(preferred);
+    push(DISCOVERY_PORT);
+    push(crate::DEFAULT_PORT);
+    for offset in 1..=8u16 {
+        push(DISCOVERY_PORT.saturating_add(offset));
+    }
+    ports
 }
 
-/// No-op outside Windows.
-#[cfg(not(windows))]
-pub fn nudge_windows_firewall() {}
+/// Keeps an explicit-port wildcard TCP listener open on Windows while a LAN
+/// host or browser is active so Windows Defender Firewall prompts the user to
+/// allow incoming traffic. No-op on other platforms.
+pub(crate) struct FirewallNudge {
+    #[cfg(windows)]
+    _listener: Option<std::net::TcpListener>,
+}
+
+impl FirewallNudge {
+    #[cfg(windows)]
+    pub(crate) fn start(preferred_port: u16) -> Self {
+        let listener = firewall_nudge_ports(preferred_port)
+            .into_iter()
+            .find_map(|port| {
+                let l = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok()?;
+                let _ = l.set_nonblocking(true);
+                Some(l)
+            });
+        Self {
+            _listener: listener,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn start(_preferred_port: u16) -> Self {
+        Self {}
+    }
+}
 
 /// The addresses other machines on the LAN can reach this one at, best
 /// first: private IPv4 (home and office networks), other IPv4, then IPv6.
@@ -902,11 +936,12 @@ pub struct Browser {
     udp: Option<UdpBrowser>,
     local_subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
     warning: Option<String>,
+    _firewall: FirewallNudge,
 }
 
 impl Browser {
     pub fn new() -> Result<Browser, String> {
-        nudge_windows_firewall();
+        let firewall = FirewallNudge::start(DISCOVERY_PORT);
         let local_subnets = local_ipv4_subnets();
         let mdns = MdnsBrowser::new();
         let udp = UdpBrowser::new(DISCOVERY_PORT);
@@ -916,18 +951,21 @@ impl Browser {
                 udp: Some(u),
                 local_subnets,
                 warning: None,
+                _firewall: firewall,
             }),
             (Ok(m), Err(eu)) => Ok(Browser {
                 mdns: Some(m),
                 udp: None,
                 local_subnets,
                 warning: Some(format!("UDP broadcast unavailable ({eu}); using mDNS only")),
+                _firewall: firewall,
             }),
             (Err(em), Ok(u)) => Ok(Browser {
                 mdns: None,
                 udp: Some(u),
                 local_subnets,
                 warning: Some(format!("mDNS unavailable ({em}); using UDP broadcast only")),
+                _firewall: firewall,
             }),
             (Err(em), Err(eu)) => Err(format!("mDNS: {em}; UDP: {eu}")),
         }
@@ -1249,5 +1287,22 @@ mod tests {
         let found = browser.values();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].addrs, vec![sa("127.0.0.1:47430")]);
+    }
+
+    #[test]
+    fn firewall_nudge_ports_are_explicit_and_unique() {
+        let from_game = firewall_nudge_ports(crate::DEFAULT_PORT);
+        assert_eq!(from_game[0], crate::DEFAULT_PORT);
+        assert_eq!(from_game[1], DISCOVERY_PORT);
+        assert!(from_game.iter().all(|&p| p != 0));
+        assert_eq!(
+            from_game.len(),
+            from_game.iter().collect::<HashSet<_>>().len()
+        );
+
+        // Ephemeral 0 is never included in the candidate list.
+        let from_zero = firewall_nudge_ports(0);
+        assert_eq!(from_zero[0], DISCOVERY_PORT);
+        assert!(from_zero.iter().all(|&p| p != 0));
     }
 }

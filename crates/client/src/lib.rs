@@ -455,7 +455,14 @@ pub fn run(cli: Launch) {
     #[cfg(target_os = "android")]
     app.insert_resource(RenderErrorHandler(android_render_error))
         .init_resource::<SystemBarRecheck>()
-        .add_systems(Update, (sync_system_bars, exit_if_finishing));
+        .add_systems(
+            Update,
+            (
+                sync_system_bars,
+                exit_if_finishing,
+                local_network_permission.after(multicast_lock),
+            ),
+        );
     let exit = app.run();
     #[cfg(target_os = "android")]
     exit_guard.record_exit(exit);
@@ -590,20 +597,25 @@ impl MulticastLock {
     }
 }
 
-/// Hold the multicast lock while the Join page or `--find` looks for
+/// Hold the multicast lock while the Join/Host page or `--find` looks for
 /// games, or a game hosted here advertises itself, and only then: it costs
 /// a phone battery.
-fn multicast_lock(mut menu: ResMut<Menu>, s: Res<Session>, mut lock: Local<Multicast>) {
-    let want = menu.browsing() || s.on_lan();
+fn multicast_lock(mut menu: ResMut<Menu>, mut s: ResMut<Session>, mut lock: Local<Multicast>) {
+    let want = menu.browsing() || menu.hosting_setup() || s.on_lan();
     match (&*lock, want) {
         (Multicast::Off, true) => {
             *lock = match MulticastLock::acquire() {
                 Ok(l) => {
-                    // On Android, `menu::open(Page::Join)` sends its first
-                    // discovery query before this system runs; re-probe once
-                    // the Wi-Fi multicast filter is lifted.
-                    if cfg!(target_os = "android") && menu.browsing() {
-                        menu.refresh_browser();
+                    // On Android, opening Join or starting a Host may send its
+                    // first discovery packets before this system runs; re-probe
+                    // and re-announce once the Wi-Fi multicast filter is lifted.
+                    if cfg!(target_os = "android") {
+                        if menu.browsing() {
+                            menu.refresh_browser();
+                        }
+                        if s.on_lan() {
+                            s.refresh_lan();
+                        }
                     }
                     Multicast::Held { _lock: l }
                 }
@@ -615,6 +627,89 @@ fn multicast_lock(mut menu: ResMut<Menu>, s: Res<Session>, mut lock: Local<Multi
         }
         (Multicast::Held { .. } | Multicast::Failed, false) => *lock = Multicast::Off,
         _ => {}
+    }
+}
+
+/// Tracks Android 17's runtime `ACCESS_LOCAL_NETWORK` permission while the
+/// user is in a LAN menu or session so we request it once per entry and
+/// immediately re-probe / re-announce once granted.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct LocalNetPerm {
+    was_wanted: bool,
+    was_in_session: bool,
+    was_denied: bool,
+    last_check: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "android")]
+fn local_network_permission(
+    mut menu: ResMut<Menu>,
+    mut s: ResMut<Session>,
+    mut state: Local<LocalNetPerm>,
+) {
+    let in_session = s.uses_local_network();
+    let want = menu.browsing() || menu.hosting_setup() || in_session;
+    if !want {
+        state.was_wanted = false;
+        state.was_in_session = false;
+        state.was_denied = false;
+        state.last_check = None;
+        s.local_net_denied = false;
+        return;
+    }
+
+    let now = std::time::Instant::now();
+    let entered = !state.was_wanted;
+    let entered_session = in_session && !state.was_in_session;
+    state.was_wanted = true;
+    state.was_in_session = in_session;
+
+    if entered || entered_session {
+        state.last_check = Some(now);
+        if android::has_local_network_permission() {
+            s.local_net_denied = false;
+            if state.was_denied {
+                state.was_denied = false;
+                if menu.browsing() {
+                    menu.restart_browser();
+                }
+                if in_session {
+                    s.refresh_lan();
+                }
+            }
+        } else {
+            state.was_denied = true;
+            android::request_local_network_permission();
+            if menu.browsing() {
+                menu.set_note(Some("Allow local network access to find LAN games".into()));
+            }
+            if in_session {
+                s.local_net_denied = true;
+                if entered_session {
+                    warn!("Android ACCESS_LOCAL_NETWORK permission not granted; LAN play blocked");
+                }
+            }
+        }
+        return;
+    }
+
+    if state.was_denied
+        && state
+            .last_check
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(250))
+    {
+        state.last_check = Some(now);
+        if android::has_local_network_permission() {
+            state.was_denied = false;
+            s.local_net_denied = false;
+            if menu.browsing() {
+                menu.restart_browser();
+            }
+            if in_session {
+                s.refresh_lan();
+            }
+        }
     }
 }
 

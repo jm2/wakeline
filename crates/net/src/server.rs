@@ -168,6 +168,9 @@ pub(crate) enum Inbound {
     },
     /// The host pauses or resumes the game.
     Pause(bool),
+    /// Re-announce the LAN advert (e.g. after Android acquires the multicast
+    /// lock or receives local-network permission).
+    RefreshAdvert,
 }
 
 /// The game's clock: time since the server started, less the time it has
@@ -289,6 +292,7 @@ pub struct ServerHandle {
     net_stop: Option<tokio::sync::oneshot::Sender<()>>,
     game: Option<JoinHandle<()>>,
     net: Option<JoinHandle<()>>,
+    _firewall: Option<discovery::FirewallNudge>,
     clock: Arc<GameClock>,
     pub addr: Option<SocketAddr>,
     pub fingerprint: Option<Fingerprint>,
@@ -302,10 +306,16 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
     let ids = Arc::new(AtomicU64::new(1));
     let stop = Arc::new(AtomicBool::new(false));
     let clock = Arc::new(GameClock::new());
-    let (mut addr, mut fingerprint, mut net, mut net_stop) = (None, None, None, None);
+    let (mut addr, mut fingerprint, mut net, mut net_stop, mut firewall) =
+        (None, None, None, None, None);
     if let Some(bind) = cfg.bind {
         if !bind.ip().is_loopback() {
-            discovery::nudge_windows_firewall();
+            let nudge_port = if bind.port() != 0 {
+                bind.port()
+            } else {
+                crate::DEFAULT_PORT
+            };
+            firewall = Some(discovery::FirewallNudge::start(nudge_port));
         }
         let (qcfg, fp) = tls::server_config()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -345,10 +355,13 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         }
         _ => (None, None),
     };
+    let advert_port = addr.map(|a| a.port());
     let (s, gclock) = (stop.clone(), clock.clone());
     let game = std::thread::Builder::new()
         .name("wakeline-game".into())
-        .spawn(move || Game::new(cfg, gclock, advert).run(rx, &waiting, s))
+        .spawn(move || {
+            Game::new(cfg, gclock, advert, advert_port, fingerprint).run(rx, &waiting, s)
+        })
         .map_err(|e| e.to_string())?;
     Ok(ServerHandle {
         inbound: tx,
@@ -357,6 +370,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         net_stop,
         game: Some(game),
         net,
+        _firewall: firewall,
         clock,
         addr,
         fingerprint,
@@ -391,6 +405,12 @@ impl ServerHandle {
     /// no ticks pass and every countdown waits, and inputs are refused.
     pub fn set_paused(&self, paused: bool) {
         self.inbound.send(Inbound::Pause(paused));
+    }
+
+    /// Re-announce the LAN advert (e.g. after Android acquires its Wi-Fi
+    /// multicast lock or receives local-network permission).
+    pub fn refresh_discovery(&self) {
+        self.inbound.send(Inbound::RefreshAdvert);
     }
 
     /// Where others on the LAN can join this game, best first: the
@@ -544,13 +564,22 @@ struct Game {
     conns: BTreeMap<u64, Conn>,
     stage: Stage,
     advert: Option<discovery::Advert>,
+    advert_port: Option<u16>,
+    advert_retry: Option<(Instant, u8)>,
+    fingerprint: Option<Fingerprint>,
     matches: u64,
     /// Every token this game has given out (the latest [`KNOWN_TOKENS`]).
     known: VecDeque<SeatToken>,
 }
 
 impl Game {
-    fn new(cfg: ServerConfig, clock: Arc<GameClock>, advert: Option<discovery::Advert>) -> Game {
+    fn new(
+        cfg: ServerConfig,
+        clock: Arc<GameClock>,
+        advert: Option<discovery::Advert>,
+        advert_port: Option<u16>,
+        fingerprint: Option<Fingerprint>,
+    ) -> Game {
         let starts_at = (cfg.humans == 0).then_some(0);
         Game {
             cfg,
@@ -559,6 +588,9 @@ impl Game {
             conns: BTreeMap::new(),
             stage: Stage::Lobby { starts_at },
             advert,
+            advert_port,
+            advert_retry: None,
+            fingerprint,
             matches: 0,
             known: VecDeque::new(),
         }
@@ -609,6 +641,7 @@ impl Game {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             self.stand_in_for_the_away();
+            self.retry_advert();
             self.advance();
         }
     }
@@ -635,6 +668,64 @@ impl Game {
                     self.paused_at = p.then(Instant::now);
                     self.broadcast_lobby();
                 }
+            }
+            Inbound::RefreshAdvert => self.refresh_advert(0),
+        }
+    }
+
+    fn retry_advert(&mut self) {
+        if let Some((at, attempt)) = self.advert_retry
+            && Instant::now() >= at
+        {
+            self.advert_retry = None;
+            if self.advert.is_none() {
+                self.refresh_advert(attempt);
+            }
+        }
+    }
+
+    fn refresh_advert(&mut self, attempt: u8) {
+        const MAX_RETRIES: u8 = 5;
+        if !self.cfg.advertise {
+            self.advert_retry = None;
+            return;
+        }
+        let Some(port) = self.advert_port else {
+            self.advert_retry = None;
+            return;
+        };
+        let people = self.conns.len() as u16;
+        let open = self
+            .cfg
+            .max_riders
+            .saturating_sub(people + self.cfg.bots.len() as u16);
+        if open == 0 {
+            self.advert_retry = None;
+            return;
+        }
+        // Drop first so any mDNS daemon or UDP responder started before
+        // Android granted ACCESS_LOCAL_NETWORK / MulticastLock releases its
+        // sockets and re-joins multicast cleanly.
+        self.advert = None;
+        let info = GameInfo {
+            name: self.cfg.name.clone(),
+            major: proto::PROTOCOL_MAJOR,
+            ruleset: self.cfg.rules.mode.key().into(),
+            free: open,
+            seats: self.cfg.max_riders,
+            fingerprint: self.fingerprint,
+        };
+        match discovery::advertise(&info, port) {
+            Ok(ad) => {
+                self.advert = Some(ad);
+                self.advert_retry = None;
+            }
+            Err(_) if attempt < MAX_RETRIES => {
+                let delay = Duration::from_secs(1 << attempt);
+                self.advert_retry = Some((Instant::now() + delay, attempt + 1));
+            }
+            Err(_) => {
+                self.advert_retry = None;
             }
         }
     }
@@ -1503,7 +1594,7 @@ mod tests {
             bots: Vec::new(),
             ..ServerConfig::default()
         };
-        Game::new(cfg, Arc::new(GameClock::new()), None)
+        Game::new(cfg, Arc::new(GameClock::new()), None, None, None)
     }
 
     /// A player in the host's own process, at `ip`; its messages.

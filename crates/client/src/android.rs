@@ -159,6 +159,126 @@ impl Drop for MulticastLock {
     }
 }
 
+const ACCESS_LOCAL_NETWORK: &str = "android.permission.ACCESS_LOCAL_NETWORK";
+const LOCAL_NETWORK_PERMISSION_REQUEST_CODE: i32 = 4743;
+const PERMISSION_GRANTED: i32 = 0;
+
+static TARGET_SDK: OnceLock<i32> = OnceLock::new();
+
+fn app_target_sdk(env: &mut Env, activity: &JObject) -> jni::errors::Result<Option<i32>> {
+    if let Some(&v) = TARGET_SDK.get() {
+        return Ok(Some(v));
+    }
+    let info = env
+        .call_method(
+            activity,
+            jni_str!("getApplicationInfo"),
+            jni_sig!(() -> android.content.pm.ApplicationInfo),
+            &[],
+        )?
+        .l()?;
+    if info.is_null() {
+        return Ok(None);
+    }
+    let target = env
+        .get_field(&info, jni_str!("targetSdkVersion"), jni_sig!(int))?
+        .i()?;
+    let _ = TARGET_SDK.set(target);
+    Ok(Some(target))
+}
+
+/// Whether this app is allowed to use local-network sockets on Android.
+///
+/// Starting on Android 17 (API 37), apps targeting SDK 37+ need the runtime
+/// `ACCESS_LOCAL_NETWORK` permission before LAN UDP/TCP traffic succeeds
+/// (otherwise sockets fail with `EPERM`). On older Android versions or builds
+/// targeting SDK 36 and below, `INTERNET` grants LAN access implicitly.
+pub fn has_local_network_permission() -> bool {
+    if AndroidApp::sdk_version() < 37 {
+        return true;
+    }
+    let Some(app) = ANDROID_APP.get() else {
+        return true;
+    };
+    // Safety: the process's JavaVM, which lives as long as the process.
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    match vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        let raw = app.activity_as_ptr() as jni::sys::jobject;
+        // Safety: a global reference to the activity, which `app` keeps.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+        if app_target_sdk(env, &activity)?.is_some_and(|sdk| sdk < 37) {
+            return Ok(true);
+        }
+        let perm = env.new_string(ACCESS_LOCAL_NETWORK)?;
+        let status = env
+            .call_method(
+                &activity,
+                jni_str!("checkSelfPermission"),
+                jni_sig!((permission: java.lang.String) -> int),
+                &[JValue::Object(&perm)],
+            )?
+            .i()?;
+        Ok(status == PERMISSION_GRANTED)
+    }) {
+        Ok(granted) => granted,
+        Err(e) => {
+            bevy::log::warn!("Couldn't check Android local-network permission: {e}");
+            true
+        }
+    }
+}
+
+/// Ask Android to show the runtime `ACCESS_LOCAL_NETWORK` permission dialog on
+/// Android 17+ when targeting SDK 37+. Runs on the Java UI thread.
+pub fn request_local_network_permission() {
+    if AndroidApp::sdk_version() < 37 {
+        return;
+    }
+    let Some(app) = ANDROID_APP.get() else {
+        return;
+    };
+    let app_ui = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        // Safety: the process's JavaVM, which lives as long as the process.
+        let vm = unsafe { jni::JavaVM::from_raw(app_ui.vm_as_ptr().cast()) };
+        let res = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let raw = app_ui.activity_as_ptr() as jni::sys::jobject;
+            // Safety: a global reference to the activity, which `app` keeps.
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            if app_target_sdk(env, &activity)?.is_some_and(|sdk| sdk < 37) {
+                return Ok(());
+            }
+            let perm = env.new_string(ACCESS_LOCAL_NETWORK)?;
+            let status = env
+                .call_method(
+                    &activity,
+                    jni_str!("checkSelfPermission"),
+                    jni_sig!((permission: java.lang.String) -> int),
+                    &[JValue::Object(&perm)],
+                )?
+                .i()?;
+            if status == PERMISSION_GRANTED {
+                return Ok(());
+            }
+            let string_cls = env.find_class(jni_str!("java/lang/String"))?;
+            let perms = env.new_object_array(1, string_cls, &perm)?;
+            env.call_method(
+                &activity,
+                jni_str!("requestPermissions"),
+                jni_sig!("([Ljava/lang/String;I)V"),
+                &[
+                    JValue::Object(&perms),
+                    JValue::Int(LOCAL_NETWORK_PERMISSION_REQUEST_CODE),
+                ],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            bevy::log::warn!("Couldn't request Android local-network permission: {e}");
+        }
+    }));
+}
+
 /// Out of a window into fullscreen, or back to that window: what winit's
 /// fullscreen calls do elsewhere, but not on Android. The system answers
 /// later, and ignores what it can't do: on a phone, where there's no window
