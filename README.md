@@ -19,7 +19,7 @@ version 3 or later.
   <img src="docs/images/eight-rider-race.webp" width="49%" alt="An eight-rider race from the high camera, behind the player's orange uniwheel, seen edge-on as it grinds along a cyan wall at speed 42.4. Ahead, the cyan rider's wheel shows side-on at the head of its wall, and pink, green and purple walls fold across the arena; the standings are at the top left and the speed, rubber and brake gauges at the bottom.">
 </p>
 
-> **Status: early development (0.1.6).** The rules, bots, LAN play and the
+> **Status: early development (0.1.7).** The rules, bots, LAN play and the
 > menus work. The numbers in the ruleset have been tuned against bots but
 > not yet against real players.
 
@@ -90,7 +90,8 @@ archives (`scripts/package.sh`), the Android app
 | Brake (hold) | Down, S, K, Space, Shift | Triggers, South, D-pad down |
 | Camera (chase, high, overhead) | C | North |
 | Menu | Esc | Start |
-| Fullscreen on / off | Alt+Enter | |
+| Fullscreen on / off | Alt+Enter (Command+Enter on macOS) | |
+| Paste in menu text fields | Ctrl+V (Command+V on macOS) | |
 
 Every press counts: two quick taps make two turns, even within one frame.
 

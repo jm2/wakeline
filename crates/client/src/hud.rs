@@ -454,8 +454,21 @@ pub fn banner(s: &Session) -> (String, String) {
                 Some(l) => {
                     let taken = l.seats.iter().filter(|x| x.taken && !x.bot).count();
                     let people = l.seats.iter().filter(|x| !x.bot).count();
+                    let blocked = if s
+                        .hosting
+                        .as_ref()
+                        .is_some_and(net::ServerHandle::discovery_blocked)
+                    {
+                        if cfg!(target_os = "macos") {
+                            "\nLocal network access blocked — enable Wakeline in System Settings > Privacy & Security > Local Network, then quit and reopen."
+                        } else {
+                            "\nLAN discovery blocked by firewall or permissions — join by address."
+                        }
+                    } else {
+                        ""
+                    };
                     format!(
-                        "Waiting for riders: {taken} of {people} seats taken{}",
+                        "Waiting for riders: {taken} of {people} seats taken{}{blocked}",
                         if s.hosting.is_some() {
                             join_hint(&s.reach)
                         } else {
