@@ -565,6 +565,7 @@ struct Game {
     stage: Stage,
     advert: Option<discovery::Advert>,
     advert_port: Option<u16>,
+    advert_retry: Option<(Instant, u8)>,
     fingerprint: Option<Fingerprint>,
     matches: u64,
     /// Every token this game has given out (the latest [`KNOWN_TOKENS`]).
@@ -588,6 +589,7 @@ impl Game {
             stage: Stage::Lobby { starts_at },
             advert,
             advert_port,
+            advert_retry: None,
             fingerprint,
             matches: 0,
             known: VecDeque::new(),
@@ -639,6 +641,7 @@ impl Game {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             self.stand_in_for_the_away();
+            self.retry_advert();
             self.advance();
         }
     }
@@ -666,15 +669,29 @@ impl Game {
                     self.broadcast_lobby();
                 }
             }
-            Inbound::RefreshAdvert => self.refresh_advert(),
+            Inbound::RefreshAdvert => self.refresh_advert(0),
         }
     }
 
-    fn refresh_advert(&mut self) {
+    fn retry_advert(&mut self) {
+        if let Some((at, attempt)) = self.advert_retry
+            && Instant::now() >= at
+        {
+            self.advert_retry = None;
+            if self.advert.is_none() {
+                self.refresh_advert(attempt);
+            }
+        }
+    }
+
+    fn refresh_advert(&mut self, attempt: u8) {
+        const MAX_RETRIES: u8 = 5;
         if !self.cfg.advertise {
+            self.advert_retry = None;
             return;
         }
         let Some(port) = self.advert_port else {
+            self.advert_retry = None;
             return;
         };
         let people = self.conns.len() as u16;
@@ -683,6 +700,7 @@ impl Game {
             .max_riders
             .saturating_sub(people + self.cfg.bots.len() as u16);
         if open == 0 {
+            self.advert_retry = None;
             return;
         }
         // Drop first so any mDNS daemon or UDP responder started before
@@ -697,8 +715,18 @@ impl Game {
             seats: self.cfg.max_riders,
             fingerprint: self.fingerprint,
         };
-        if let Ok(ad) = discovery::advertise(&info, port) {
-            self.advert = Some(ad);
+        match discovery::advertise(&info, port) {
+            Ok(ad) => {
+                self.advert = Some(ad);
+                self.advert_retry = None;
+            }
+            Err(_) if attempt < MAX_RETRIES => {
+                let delay = Duration::from_secs(1 << attempt);
+                self.advert_retry = Some((Instant::now() + delay, attempt + 1));
+            }
+            Err(_) => {
+                self.advert_retry = None;
+            }
         }
     }
 

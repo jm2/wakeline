@@ -105,6 +105,9 @@ pub struct Session {
     token: Option<SeatToken>,
     /// The connection dropped mid-match; trying to get back in.
     pub retry: Option<Retry>,
+    /// On Android 17+, `ACCESS_LOCAL_NETWORK` has not yet been granted for this
+    /// LAN session.
+    pub local_net_denied: bool,
     pub status: Status,
     pub host_name: String,
     pub fingerprint: Option<Fingerprint>,
@@ -158,6 +161,7 @@ impl Session {
             remote: None,
             token: None,
             retry: None,
+            local_net_denied: false,
             status: Status::Connecting,
             host_name: String::new(),
             fingerprint: None,

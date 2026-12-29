@@ -435,6 +435,17 @@ pub fn banner(s: &Session) -> (String, String) {
             "The host's app is in the background".into(),
         );
     }
+    if s.local_net_denied
+        && matches!(
+            s.status,
+            Status::Connecting | Status::Lobby | Status::Closed(_)
+        )
+    {
+        return (
+            "Local network blocked".into(),
+            "Allow Local network access in Android settings for LAN play".into(),
+        );
+    }
     match &s.status {
         Status::Connecting => return ("".into(), "Connecting...".into()),
         Status::Closed(why) => return ("Disconnected".into(), why.clone()),

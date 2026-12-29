@@ -1906,11 +1906,15 @@ pub fn watch(
     let closed = matches!(session.status, Status::Closed(_));
     if closed {
         menu.closed_since.get_or_insert(now);
+    } else {
+        menu.closed_since = None;
     }
     match *screen {
         Screen::Game => {
             if closed && menu.page != Some(Page::Result) {
                 menu.open(Page::Result);
+            } else if !closed && menu.page == Some(Page::Result) {
+                menu.close();
             }
         }
         Screen::Menu => {

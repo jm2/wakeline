@@ -646,7 +646,6 @@ struct LocalNetPerm {
 fn local_network_permission(
     mut menu: ResMut<Menu>,
     mut s: ResMut<Session>,
-    time: Res<Time>,
     mut state: Local<LocalNetPerm>,
 ) {
     let in_session = s.uses_local_network();
@@ -656,6 +655,7 @@ fn local_network_permission(
         state.was_in_session = false;
         state.was_denied = false;
         state.last_check = None;
+        s.local_net_denied = false;
         return;
     }
 
@@ -668,6 +668,7 @@ fn local_network_permission(
     if entered || entered_session {
         state.last_check = Some(now);
         if android::has_local_network_permission() {
+            s.local_net_denied = false;
             if state.was_denied {
                 state.was_denied = false;
                 if menu.browsing() {
@@ -683,12 +684,11 @@ fn local_network_permission(
             if menu.browsing() {
                 menu.set_note(Some("Allow local network access to find LAN games".into()));
             }
-            if entered_session {
-                s.toast(
-                    time.elapsed_secs_f64(),
-                    "Allow Local network access in Android settings for LAN play",
-                    true,
-                );
+            if in_session {
+                s.local_net_denied = true;
+                if entered_session {
+                    warn!("Android ACCESS_LOCAL_NETWORK permission not granted; LAN play blocked");
+                }
             }
         }
         return;
@@ -702,6 +702,7 @@ fn local_network_permission(
         state.last_check = Some(now);
         if android::has_local_network_permission() {
             state.was_denied = false;
+            s.local_net_denied = false;
             if menu.browsing() {
                 menu.restart_browser();
             }
