@@ -336,7 +336,7 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
         fingerprint = Some(fp);
         net_stop = Some(stop_tx);
     }
-    let (advert, discovery_warning) = match (cfg.advertise, addr) {
+    let (advert, discovery_warning, advert_start_blocked) = match (cfg.advertise, addr) {
         (true, Some(a)) => {
             let info = GameInfo {
                 name: cfg.name.clone(),
@@ -349,17 +349,22 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
             match discovery::advertise(&info, a.port()) {
                 Ok(ad) => {
                     let warn = ad.warning().map(str::to_string);
-                    (Some(ad), warn)
+                    (Some(ad), warn, false)
                 }
-                Err(e) => (None, Some(format!("LAN discovery couldn't start: {e}"))),
+                Err(e) => (
+                    None,
+                    Some(format!("LAN discovery couldn't start: {e}")),
+                    e.permission_blocked(),
+                ),
             }
         }
-        _ => (None, None),
+        _ => (None, None, false),
     };
     let discovery_blocked = Arc::new(AtomicBool::new(
-        advert
-            .as_ref()
-            .is_some_and(discovery::Advert::permission_blocked),
+        advert_start_blocked
+            || advert
+                .as_ref()
+                .is_some_and(discovery::Advert::permission_blocked),
     ));
     let blocked_t = discovery_blocked.clone();
     let advert_port = addr.map(|a| a.port());
@@ -367,7 +372,16 @@ pub fn start(cfg: ServerConfig) -> Result<ServerHandle, String> {
     let game = std::thread::Builder::new()
         .name("wakeline-game".into())
         .spawn(move || {
-            Game::new(cfg, gclock, advert, advert_port, fingerprint, blocked_t).run(rx, &waiting, s)
+            Game::new(
+                cfg,
+                gclock,
+                advert,
+                advert_port,
+                fingerprint,
+                advert_start_blocked,
+                blocked_t,
+            )
+            .run(rx, &waiting, s)
         })
         .map_err(|e| e.to_string())?;
     Ok(ServerHandle {
@@ -579,6 +593,7 @@ struct Game {
     advert: Option<discovery::Advert>,
     advert_port: Option<u16>,
     advert_retry: Option<(Instant, u8)>,
+    advert_blocked: bool,
     discovery_blocked: Arc<AtomicBool>,
     fingerprint: Option<Fingerprint>,
     matches: u64,
@@ -593,6 +608,7 @@ impl Game {
         advert: Option<discovery::Advert>,
         advert_port: Option<u16>,
         fingerprint: Option<Fingerprint>,
+        advert_blocked: bool,
         discovery_blocked: Arc<AtomicBool>,
     ) -> Game {
         let starts_at = (cfg.humans == 0).then_some(0);
@@ -605,6 +621,7 @@ impl Game {
             advert,
             advert_port,
             advert_retry: None,
+            advert_blocked,
             discovery_blocked,
             fingerprint,
             matches: 0,
@@ -659,9 +676,11 @@ impl Game {
             self.stand_in_for_the_away();
             self.retry_advert();
             self.discovery_blocked.store(
-                self.advert
-                    .as_ref()
-                    .is_some_and(discovery::Advert::permission_blocked),
+                self.advert_blocked
+                    || self
+                        .advert
+                        .as_ref()
+                        .is_some_and(discovery::Advert::permission_blocked),
                 Ordering::Relaxed,
             );
             self.advance();
@@ -741,12 +760,15 @@ impl Game {
             Ok(ad) => {
                 self.advert = Some(ad);
                 self.advert_retry = None;
+                self.advert_blocked = false;
             }
-            Err(_) if attempt < MAX_RETRIES => {
+            Err(e) if attempt < MAX_RETRIES => {
+                self.advert_blocked = e.permission_blocked();
                 let delay = Duration::from_secs(1 << attempt);
                 self.advert_retry = Some((Instant::now() + delay, attempt + 1));
             }
-            Err(_) => {
+            Err(e) => {
+                self.advert_blocked = e.permission_blocked();
                 self.advert_retry = None;
             }
         }
@@ -1622,6 +1644,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             Arc::new(AtomicBool::new(false)),
         )
     }

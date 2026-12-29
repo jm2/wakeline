@@ -721,7 +721,30 @@ pub struct Advert {
     warning: Option<String>,
 }
 
-pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, String> {
+/// Failure when neither mDNS nor UDP LAN discovery could start.
+#[derive(Clone, Debug)]
+pub struct AdvertiseError {
+    message: String,
+    permission_blocked: bool,
+}
+
+impl AdvertiseError {
+    /// Whether discovery failed due to OS local-network permission policy
+    /// (such as macOS `kDNSServiceErr_PolicyDenied`).
+    pub fn permission_blocked(&self) -> bool {
+        self.permission_blocked
+    }
+}
+
+impl std::fmt::Display for AdvertiseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AdvertiseError {}
+
+pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, AdvertiseError> {
     let mdns = MdnsAdvert::start(info, port);
     let udp = UdpResponder::start(info, port, SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)));
     match (mdns, udp) {
@@ -750,7 +773,10 @@ pub fn advertise(info: &GameInfo, port: u16) -> Result<Advert, String> {
                 )),
             })
         }
-        (Err(em), Err(eu)) => Err(format!("mDNS: {em}; UDP: {eu}")),
+        (Err(em), Err(eu)) => Err(AdvertiseError {
+            permission_blocked: matches!(em, MdnsError::PolicyDenied),
+            message: format!("mDNS: {em}; UDP: {eu}"),
+        }),
     }
 }
 

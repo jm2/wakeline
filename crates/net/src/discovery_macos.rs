@@ -17,7 +17,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     Found, GameInfo, LISTED_MOST, MAX_ADDRS_PER_GAME, MdnsError, SERVICE_REGTYPE,
@@ -38,6 +38,9 @@ const K_DNS_SERVICE_FLAGS_SHARE_CONNECTION: DNSServiceFlags = 0x4000;
 const K_DNS_SERVICE_INTERFACE_INDEX_ANY: u32 = 0;
 const K_DNS_SERVICE_PROTOCOL_IPV4: DNSServiceProtocol = 0x01;
 const K_DNS_SERVICE_PROTOCOL_IPV6: DNSServiceProtocol = 0x02;
+
+const MAX_ADVERT_RETRIES: u8 = 5;
+const ADVERT_RETRY_DELAY: Duration = Duration::from_secs(3);
 
 const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
@@ -336,6 +339,9 @@ impl MdnsAdvert {
                     None
                 };
 
+                let mut retry_at: Option<Instant> = None;
+                let mut retry_count: u8 = 0;
+
                 loop {
                     let mut stop = false;
                     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -345,6 +351,8 @@ impl MdnsAdvert {
                                 break;
                             }
                             AdvertCmd::SetOpen(open) => {
+                                retry_at = None;
+                                retry_count = 0;
                                 if open == 0 {
                                     if let Some(r) = sd_ref.take() {
                                         // SAFETY: Owned exclusively by this thread.
@@ -380,7 +388,10 @@ impl MdnsAdvert {
                                             Err(MdnsError::PolicyDenied) => {
                                                 denied_t.store(true, Ordering::Relaxed);
                                             }
-                                            Err(MdnsError::Other(_)) => {}
+                                            Err(MdnsError::Other(_)) => {
+                                                retry_at =
+                                                    Some(Instant::now() + ADVERT_RETRY_DELAY);
+                                            }
                                         }
                                     }
                                 }
@@ -406,20 +417,34 @@ impl MdnsAdvert {
                                     // SAFETY: Deallocated strictly after callback returns.
                                     unsafe { DNSServiceRefDeallocate(r) };
                                     sd_ref = None;
+                                    if info.free > 0 && !denied && retry_count < MAX_ADVERT_RETRIES
+                                    {
+                                        retry_at = Some(Instant::now() + ADVERT_RETRY_DELAY);
+                                    }
+                                } else if !denied {
+                                    retry_count = 0;
+                                    retry_at = None;
                                 }
                             }
                             PollOutcome::Error(err) => {
-                                if is_dns_sd_policy_denied(err) {
+                                let denied = is_dns_sd_policy_denied(err);
+                                if denied {
                                     denied_t.store(true, Ordering::Relaxed);
                                 }
                                 // SAFETY: Connection errored; release before looping.
                                 unsafe { DNSServiceRefDeallocate(r) };
                                 sd_ref = None;
+                                if info.free > 0 && !denied && retry_count < MAX_ADVERT_RETRIES {
+                                    retry_at = Some(Instant::now() + ADVERT_RETRY_DELAY);
+                                }
                             }
                             PollOutcome::Dead => {
                                 // SAFETY: Socket closed; release before looping.
                                 unsafe { DNSServiceRefDeallocate(r) };
                                 sd_ref = None;
+                                if info.free > 0 && retry_count < MAX_ADVERT_RETRIES {
+                                    retry_at = Some(Instant::now() + ADVERT_RETRY_DELAY);
+                                }
                             }
                         }
                     } else {
@@ -429,6 +454,8 @@ impl MdnsAdvert {
                             }
                             Ok(AdvertCmd::SetOpen(open)) => {
                                 info.free = open;
+                                retry_at = None;
+                                retry_count = 0;
                                 if open > 0 {
                                     match register_service(&info, port, state_ptr) {
                                         Ok(r) => {
@@ -438,11 +465,35 @@ impl MdnsAdvert {
                                         Err(MdnsError::PolicyDenied) => {
                                             denied_t.store(true, Ordering::Relaxed);
                                         }
-                                        Err(MdnsError::Other(_)) => {}
+                                        Err(MdnsError::Other(_)) => {
+                                            retry_at = Some(Instant::now() + ADVERT_RETRY_DELAY);
+                                        }
                                     }
                                 }
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if info.free > 0
+                                    && retry_at.is_some_and(|t| Instant::now() >= t)
+                                    && retry_count < MAX_ADVERT_RETRIES
+                                {
+                                    retry_count += 1;
+                                    match register_service(&info, port, state_ptr) {
+                                        Ok(r) => {
+                                            denied_t.store(false, Ordering::Relaxed);
+                                            sd_ref = Some(r);
+                                            retry_at = None;
+                                        }
+                                        Err(MdnsError::PolicyDenied) => {
+                                            denied_t.store(true, Ordering::Relaxed);
+                                            retry_at = None;
+                                        }
+                                        Err(MdnsError::Other(_)) => {
+                                            retry_at = (retry_count < MAX_ADVERT_RETRIES)
+                                                .then(|| Instant::now() + ADVERT_RETRY_DELAY);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -520,6 +571,7 @@ enum PendingAction {
     },
     AddrUpdate {
         key: ServiceKey,
+        addr_gen: u64,
         ip: IpAddr,
         add: bool,
     },
@@ -528,6 +580,7 @@ enum PendingAction {
 struct OpCtx {
     state: *mut BrowseState,
     key: ServiceKey,
+    addr_gen: u64,
 }
 
 struct ChildOp {
@@ -550,6 +603,7 @@ struct ResolvedEntry {
     hosttarget: String,
     iface: u32,
     port: u16,
+    addr_gen: u64,
     ips: HashSet<IpAddr>,
 }
 
@@ -690,6 +744,7 @@ unsafe extern "C" fn get_addr_info_reply(
     if let Some(ip) = parse_bsd_sockaddr(sa_family, bytes) {
         state.pending.push(PendingAction::AddrUpdate {
             key: ctx.key.clone(),
+            addr_gen: ctx.addr_gen,
             ip,
             add: (flags & K_DNS_SERVICE_FLAGS_ADD) != 0,
         });
@@ -702,6 +757,7 @@ struct BrowserSession {
     resolves: HashMap<ServiceKey, ChildOp>,
     addrs: HashMap<ServiceKey, ChildOp>,
     entries: BTreeMap<ServiceKey, ResolvedEntry>,
+    next_addr_gen: u64,
 }
 
 impl BrowserSession {
@@ -728,6 +784,7 @@ impl BrowserSession {
             resolves: HashMap::new(),
             addrs: HashMap::new(),
             entries: BTreeMap::new(),
+            next_addr_gen: 0,
         };
         if let Err(e) = session.start_browse(state_ptr) {
             session.close();
@@ -816,6 +873,7 @@ impl BrowserSession {
                     let ctx_ptr = Box::into_raw(Box::new(OpCtx {
                         state: state_ptr,
                         key: key.clone(),
+                        addr_gen: 0,
                     }));
                     let mut child = self.main_ref;
                     // SAFETY: Shared child op; `ctx_ptr` is freed by `ChildOp::deallocate`
@@ -897,6 +955,7 @@ impl BrowserSession {
                                     hosttarget: hosttarget.clone(),
                                     iface,
                                     port,
+                                    addr_gen: 0,
                                     ips: HashSet::new(),
                                 },
                             );
@@ -908,12 +967,18 @@ impl BrowserSession {
                         if let Some(old) = self.addrs.remove(&key) {
                             old.deallocate();
                         }
+                        self.next_addr_gen = self.next_addr_gen.wrapping_add(1);
+                        let addr_gen = self.next_addr_gen;
+                        if let Some(entry) = self.entries.get_mut(&key) {
+                            entry.addr_gen = addr_gen;
+                        }
                         let Ok(c_host) = CString::new(hosttarget.as_str()) else {
                             continue;
                         };
                         let ctx_ptr = Box::into_raw(Box::new(OpCtx {
                             state: state_ptr,
                             key: key.clone(),
+                            addr_gen,
                         }));
                         let mut child = self.main_ref;
                         // SAFETY: Shared child op; `ctx_ptr` is freed by `ChildOp::deallocate`
@@ -946,8 +1011,15 @@ impl BrowserSession {
                         }
                     }
                 }
-                PendingAction::AddrUpdate { key, ip, add } => {
-                    if let Some(entry) = self.entries.get_mut(&key) {
+                PendingAction::AddrUpdate {
+                    key,
+                    addr_gen,
+                    ip,
+                    add,
+                } => {
+                    if let Some(entry) = self.entries.get_mut(&key)
+                        && entry.addr_gen == addr_gen
+                    {
                         if add {
                             policy_denied = false;
                             if entry.ips.len() < MAX_ADDRS_PER_GAME * 4 && entry.ips.insert(ip) {
@@ -1093,10 +1165,16 @@ impl MdnsBrowser {
                                 if let Some(dead) = session.take() {
                                     dead.close();
                                 }
+                                if let Ok(mut guard) = shared_t.lock() {
+                                    guard.entries.clear();
+                                }
                             }
                             PollOutcome::Dead => {
                                 if let Some(dead) = session.take() {
                                     dead.close();
+                                }
+                                if let Ok(mut guard) = shared_t.lock() {
+                                    guard.entries.clear();
                                 }
                             }
                         }

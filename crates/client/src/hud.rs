@@ -460,7 +460,7 @@ pub fn banner(s: &Session) -> (String, String) {
                         .is_some_and(net::ServerHandle::discovery_blocked)
                     {
                         if cfg!(target_os = "macos") {
-                            "\nLAN discovery blocked — allow Local Network in System Settings, or join by address."
+                            "\nLocal network access blocked — enable Wakeline in System Settings > Privacy & Security > Local Network, then quit and reopen."
                         } else {
                             "\nLAN discovery blocked by firewall or permissions — join by address."
                         }

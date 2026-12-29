@@ -121,6 +121,7 @@ fn platform_read_text() -> Option<String> {
     unsafe extern "system" {
         fn GlobalLock(hmem: *mut c_void) -> *const c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
     }
 
     struct ClipboardGuard;
@@ -154,18 +155,30 @@ fn platform_read_text() -> Option<String> {
         if handle.is_null() {
             return None;
         }
+        let alloc_units = GlobalSize(handle) / std::mem::size_of::<u16>();
+        if alloc_units == 0 {
+            return None;
+        }
+        let max_units = MAX_UTF16_UNITS.min(alloc_units);
         let ptr = GlobalLock(handle).cast::<u16>();
         if ptr.is_null() {
             return None;
         }
         let _lock = LockGuard(handle);
         let mut len = 0usize;
-        while len < MAX_UTF16_UNITS && *ptr.add(len) != 0 {
+        while len < max_units && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
         Some(String::from_utf16_lossy(slice))
     }
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+enum ToolOutcome {
+    Ok(String),
+    Failed,
+    TimedOut,
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
@@ -180,28 +193,38 @@ fn platform_read_text() -> Option<String> {
         cmds.push(("xsel", &["--clipboard", "--output"]));
     }
     for (prog, args) in cmds {
-        if let Some(text) = run_clipboard_tool(prog, args) {
-            return Some(text);
+        match run_clipboard_tool(prog, args) {
+            ToolOutcome::Ok(text) => return Some(text),
+            ToolOutcome::Failed => {}
+            // Abort the fallback chain if a clipboard provider hangs so we
+            // never stall multiple timeouts in a single frame.
+            ToolOutcome::TimedOut => return None,
         }
     }
     None
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn run_clipboard_tool(prog: &str, args: &[&str]) -> Option<String> {
+fn run_clipboard_tool(prog: &str, args: &[&str]) -> ToolOutcome {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let mut child = Command::new(prog)
+    let Ok(mut child) = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
+    else {
+        return ToolOutcome::Failed;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ToolOutcome::Failed;
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -210,16 +233,20 @@ fn run_clipboard_tool(prog: &str, args: &[&str]) -> Option<String> {
             .read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
-    let bytes = rx.recv_timeout(Duration::from_millis(250)).ok();
+    let Ok(bytes) = rx.recv_timeout(Duration::from_millis(150)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ToolOutcome::TimedOut;
+    };
     let ok = match child.try_wait() {
         Ok(Some(status)) => status.success(),
         _ => {
-            let deadline = std::time::Instant::now() + Duration::from_millis(100);
+            let deadline = std::time::Instant::now() + Duration::from_millis(20);
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break status.success(),
                     Ok(None) if std::time::Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(5));
+                        std::thread::sleep(Duration::from_millis(2));
                     }
                     _ => {
                         let _ = child.kill();
@@ -230,11 +257,10 @@ fn run_clipboard_tool(prog: &str, args: &[&str]) -> Option<String> {
             }
         }
     };
-    let bytes = bytes?;
     if !ok && bytes.len() < MAX_CLIPBOARD_BYTES {
-        return None;
+        return ToolOutcome::Failed;
     }
-    Some(utf8_prefix_lossy(&bytes))
+    ToolOutcome::Ok(utf8_prefix_lossy(&bytes))
 }
 
 #[cfg(target_os = "android")]
